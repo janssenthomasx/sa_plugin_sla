@@ -2364,50 +2364,29 @@ pub const Codegen = struct {
     /// original buffers while this store leaves the owner whole.
     fn emitTakeReplaceSourceNull(self: *Codegen, src: *const ast.Node, hoisted_allocs: *const std.array_list.Managed([]const u8)) CodegenError!void {
         const src_ty = self.tc.expr_types.get(src) orelse return CodegenError.CodegenError;
-        const empty_reg = try self.newTmp();
-        if (lowering_rules.isStringType(src_ty)) {
-            self.outPrint("    EXPAND STRING_BUF_NEW {s}\n", .{empty_reg}) catch return CodegenError.CodegenError;
-        } else {
-            self.outPrint("    EXPAND VEC_NEW {s}\n", .{empty_reg}) catch return CodegenError.CodegenError;
+        // 50156 C: a pure index place delegates to the shared index
+        // take, which supports struct/tuple/array/enum element empties
+        // and GrowVec slots (the historical arm only wrote String/Vec
+        // empties through a Vec_ptr slot address).
+        if (src.* == .index_expr) {
+            if (!try self.emitIndexTakeNull(&src.index_expr, hoisted_allocs)) return CodegenError.CodegenError;
+            return;
         }
+        const empty_reg = (try self.genEmptyValueReg(src_ty)) orelse blk: {
+            const fallback = try self.newTmp();
+            if (lowering_rules.isStringType(src_ty)) {
+                self.outPrint("    EXPAND STRING_BUF_NEW {s}\n", .{fallback}) catch return CodegenError.CodegenError;
+            } else {
+                self.outPrint("    EXPAND VEC_NEW {s}\n", .{fallback}) catch return CodegenError.CodegenError;
+            }
+            break :blk fallback;
+        };
         switch (src.*) {
             .field_expr => |field| {
                 const projection = try self.genFieldAddress(&field, hoisted_allocs);
                 try self.rememberAddressProjectionSource(projection);
                 self.outPrint("    store {s}+0, {s} as ptr\n", .{ projection.ptr, empty_reg }) catch return CodegenError.CodegenError;
                 try self.emitRelease(projection.ptr);
-            },
-            .index_expr => |idx| {
-                const target_ty = self.resolvedTypeForExpr(idx.target) orelse return CodegenError.CodegenError;
-                if (vecElementType(target_ty)) |elem_ty| {
-                    const vec_receiver = try self.genVecOwnerReceiver(idx.target, hoisted_allocs);
-                    const vec_reg = vec_receiver.reg;
-                    const index_reg = try self.genExpr(idx.index, hoisted_allocs);
-                    const data_reg = try self.newTmp();
-                    const offset_reg = try self.newTmp();
-                    const slot_reg = try self.newTmp();
-                    self.outPrint("    {s} = load {s}+Vec_ptr as ptr\n", .{ data_reg, vec_reg }) catch return CodegenError.CodegenError;
-                    self.outPrint("    {s} = mul {s}, {}\n", .{ offset_reg, index_reg, self.vecElementSlotSize(elem_ty) }) catch return CodegenError.CodegenError;
-                    self.outPrint("    {s} = ptr_add {s}, {s}\n", .{ slot_reg, data_reg, offset_reg }) catch return CodegenError.CodegenError;
-                    self.outPrint("    store {s}+0, {s} as u64\n", .{ slot_reg, empty_reg }) catch return CodegenError.CodegenError;
-                    try self.emitRelease(slot_reg);
-                    try self.emitRelease(offset_reg);
-                    try self.emitRelease(data_reg);
-                    // DEF-TEXT-VECINDEX-FIELDASSIGN-TEMP-RETIRE (audit,
-                    // emitReplaceSourceNullText arm): the nulling
-                    // recompute must retire a materializing cast's fresh
-                    // index temp like every other index sequence;
-                    // callArgNeedsRelease excludes cast results, so the
-                    // recomputed `items[idx as u64]` temp stayed Active
-                    // at function exit (MemoryLeak 1012).
-                    if (self.indexResultNeedsRelease(idx.index)) try self.emitRelease(index_reg);
-                    if (vec_receiver.release_reg) |release_reg| try self.emitRelease(release_reg);
-                    if (vec_receiver.consume_reg) |consume_reg| try self.emitForgetMovedValue(consume_reg);
-                } else {
-                    const addr = try self.genIndexAddress(&idx, hoisted_allocs, 87);
-                    self.outPrint("    store {s}+0, {s} as {s}\n", .{ addr.ptr, empty_reg, typeString(addr.elem_ty) }) catch return CodegenError.CodegenError;
-                    try self.finishIndexAddress(addr);
-                }
             },
             .deref_expr => |d| {
                 const addr_reg = try self.genExpr(d.expr, hoisted_allocs);
@@ -2421,6 +2400,235 @@ pub const Codegen = struct {
             else => return CodegenError.CodegenError,
         }
         try self.emitForgetMovedValue(empty_reg);
+    }
+
+    /// 50156 C (muse 50156/50211, codegen true take/replace): does a
+    /// Vec/GrowVec whole-element index place `v[i]` qualify for a
+    /// take/replace at an ownership-transfer point? The element must
+    /// own heap storage whose shallow slot load would alias the slot,
+    /// and an empty replacement must be constructible for the slot.
+    /// Inline-POD elements (materialized fresh by genLoadSlotValue)
+    /// and Copy / small-plain slot structs (copied by the load) do
+    /// not qualify; shapes with no empty form keep the
+    /// clone-on-extract fallback at transfer points.
+    fn indexTakeQualifies(self: *Codegen, expr: *const ast.Node) bool {
+        if (expr.* != .index_expr) return false;
+        const idx = &expr.index_expr;
+        const target_ty = self.resolvedTypeForExpr(idx.target) orelse return false;
+        const elem_ty = vecElementType(target_ty) orelse lowering_rules.growVecElementType(target_ty) orelse return false;
+        if (self.inlinePodElement(elem_ty)) return false;
+        if (self.slotCopyStructType(elem_ty)) |copy_ty| {
+            if (self.typeIsCopyStruct(copy_ty) or self.typeIsSmallPlainSlotStruct(copy_ty)) return false;
+        }
+        if (!self.typeOwnsForIndexTake(elem_ty, 0)) return false;
+        return self.emptyValueMakeable(elem_ty, 0);
+    }
+
+    fn typeOwnsForIndexTake(self: *Codegen, ty: *const ast.Type, depth: usize) bool {
+        if (depth > 8) return false;
+        if (lowering_rules.isStringType(ty)) return true;
+        if (vecElementType(ty) != null) return true;
+        if (lowering_rules.growVecElementType(ty) != null) return true;
+        switch (ty.*) {
+            .tuple => |tuple| {
+                for (tuple.elems) |elem| {
+                    if (self.typeOwnsForIndexTake(elem, depth + 1)) return true;
+                }
+                return false;
+            },
+            .array => return true,
+            .user_defined => {
+                if (optionInnerType(ty) != null) return true;
+                if (resultOkType(ty) != null) return true;
+                if (self.structDeclForType(ty) != null) return true;
+                if (self.enumDeclForValueType(ty) != null) return true;
+                return false;
+            },
+            else => return false,
+        }
+    }
+
+    fn emptyValueMakeable(self: *Codegen, ty: *const ast.Type, depth: usize) bool {
+        if (depth > 8) return false;
+        if (lowering_rules.isStringType(ty)) return true;
+        if (vecElementType(ty) != null) return true;
+        if (lowering_rules.growVecElementType(ty) != null) return true;
+        switch (ty.*) {
+            .primitive => return true,
+            .tuple => |tuple| {
+                for (tuple.elems) |elem| {
+                    if (!self.emptyValueMakeable(elem, depth + 1)) return false;
+                }
+                return true;
+            },
+            .array => |arr| return self.emptyValueMakeable(arr.elem, depth + 1),
+            .user_defined => {
+                if (optionInnerType(ty) != null) return true;
+                if (resultErrType(ty)) |err_ty| return self.emptyValueMakeable(err_ty, depth + 1);
+                if (self.structDeclForType(ty)) |decl| {
+                    if (decl.is_opaque or decl.is_union) return false;
+                    for (decl.fields) |field| {
+                        if (!self.emptyValueMakeable(field.ty, depth + 1)) return false;
+                    }
+                    return true;
+                }
+                if (self.enumDeclForValueType(ty)) |decl| {
+                    if (decl.variants.len == 0) return false;
+                    for (decl.variants[0].fields) |field| {
+                        if (!self.emptyValueMakeable(field.ty, depth + 1)) return false;
+                    }
+                    return true;
+                }
+                return false;
+            },
+            else => return false,
+        }
+    }
+
+    /// 50156 C: build a fresh empty/default value of `ty` (empty
+    /// String/Vec/GrowVec handle, zeroed record with recursively
+    /// empty fields, None, Err(empty), first-variant enum). Returns
+    /// null without emitting when no empty form exists.
+    fn genEmptyValueReg(self: *Codegen, ty: *const ast.Type) CodegenError!?[]const u8 {
+        if (!self.emptyValueMakeable(ty, 0)) return null;
+        const reg = try self.newTmp();
+        if (lowering_rules.isStringType(ty)) {
+            self.outPrint("    EXPAND STRING_BUF_NEW {s}\n", .{reg}) catch return CodegenError.CodegenError;
+            return reg;
+        }
+        if (vecElementType(ty) != null) {
+            self.outPrint("    EXPAND VEC_NEW {s}\n", .{reg}) catch return CodegenError.CodegenError;
+            return reg;
+        }
+        if (lowering_rules.growVecElementType(ty)) |elem_ty| {
+            self.outPrint("    EXPAND GROWVEC_NEW {s}, {}, 0\n", .{ reg, self.vecElementSlotSize(elem_ty) }) catch return CodegenError.CodegenError;
+            return reg;
+        }
+        switch (ty.*) {
+            .primitive => {
+                if (ty.primitive == .f32 or ty.primitive == .f64 or ty.primitive == .float) {
+                    try self.emitFloatConst(reg, 0.0);
+                } else {
+                    try self.emitIntConst(reg, 0);
+                }
+                return reg;
+            },
+            .tuple => |tuple| {
+                self.outPrint("    {s} = alloc {}\n", .{ reg, tupleSize(tuple) }) catch return CodegenError.CodegenError;
+                for (tuple.elems, 0..) |elem_ty, i| {
+                    const layout = tupleFieldLayout(tuple, i) orelse return CodegenError.CodegenError;
+                    try self.storeEmptyValueInto(reg, layout.offset, elem_ty, layout.ty_str);
+                }
+                return reg;
+            },
+            .array => |arr| {
+                const elem_size = typeSize(arr.elem);
+                self.outPrint("    {s} = alloc {}\n", .{ reg, @max(elem_size * arr.len, 1) }) catch return CodegenError.CodegenError;
+                for (0..arr.len) |i| {
+                    try self.storeEmptyValueInto(reg, elem_size * i, arr.elem, typeString(arr.elem));
+                }
+                return reg;
+            },
+            .user_defined => {
+                if (optionInnerType(ty) != null) {
+                    self.outPrint("    EXPAND OPTION_NEW_NONE {s}\n", .{reg}) catch return CodegenError.CodegenError;
+                    return reg;
+                }
+                if (resultErrType(ty)) |err_ty| {
+                    const payload = (try self.genEmptyValueReg(err_ty)) orelse return CodegenError.CodegenError;
+                    self.outPrint("    EXPAND RESULT_NEW_ERR {s}, {s}\n", .{ reg, payload }) catch return CodegenError.CodegenError;
+                    try self.emitForgetMovedValue(payload);
+                    return reg;
+                }
+                if (self.structDeclForType(ty)) |decl| {
+                    self.outPrint("    {s} = alloc {}\n", .{ reg, structSize(decl) }) catch return CodegenError.CodegenError;
+                    for (decl.fields) |field| {
+                        const layout = fieldLayout(decl, field.name) orelse return CodegenError.CodegenError;
+                        try self.storeEmptyValueInto(reg, layout.offset, field.ty, layout.ty_str);
+                    }
+                    return reg;
+                }
+                if (self.enumDeclForValueType(ty)) |decl| {
+                    if (decl.variants.len == 0) return null;
+                    const variant = decl.variants[0];
+                    const tag = enumVariantValue(decl, variant.name) orelse return CodegenError.CodegenError;
+                    self.outPrint("    {s} = alloc {}\n", .{ reg, enumSize(decl) }) catch return CodegenError.CodegenError;
+                    self.outPrint("    store {s}+0, {} as i64\n", .{ reg, tag }) catch return CodegenError.CodegenError;
+                    for (variant.fields) |field| {
+                        const layout = enumFieldLayout(variant, field.name) orelse return CodegenError.CodegenError;
+                        try self.storeEmptyValueInto(reg, layout.offset, field.ty, layout.ty_str);
+                    }
+                    return reg;
+                }
+                return null;
+            },
+            else => return null,
+        }
+    }
+
+    fn storeEmptyValueInto(self: *Codegen, target: []const u8, offset: usize, ty: *const ast.Type, ty_str: []const u8) CodegenError!void {
+        if (ty.* == .primitive) {
+            if (ty.primitive == .f32 or ty.primitive == .f64 or ty.primitive == .float) {
+                self.outPrint("    store {s}+{}, 0.0 as {s}\n", .{ target, offset, ty_str }) catch return CodegenError.CodegenError;
+            } else {
+                self.outPrint("    store {s}+{}, 0 as {s}\n", .{ target, offset, ty_str }) catch return CodegenError.CodegenError;
+            }
+            return;
+        }
+        const empty_reg = (try self.genEmptyValueReg(ty)) orelse return CodegenError.CodegenError;
+        self.outPrint("    store {s}+{}, ^{s} as {s}\n", .{ target, offset, empty_reg, ty_str }) catch return CodegenError.CodegenError;
+    }
+
+    /// 50156 C: write a fresh empty element value into the Vec/
+    /// GrowVec slot `idx` after the slot's previous value has been
+    /// transferred to its new owner, so the source container drops
+    /// only the empty replacement. Recomputes the slot address with
+    /// the read path's helpers (the read in the same transfer
+    /// already bounds-checked the index). Returns false without
+    /// emitting when the slot shape has no empty form.
+    fn emitIndexTakeNull(self: *Codegen, idx: *const ast.IndexExpr, hoisted_allocs: *const std.array_list.Managed([]const u8)) CodegenError!bool {
+        const target_ty = self.resolvedTypeForExpr(idx.target) orelse return false;
+        const is_grow = lowering_rules.growVecElementType(target_ty) != null;
+        const elem_ty = vecElementType(target_ty) orelse lowering_rules.growVecElementType(target_ty) orelse return false;
+        if (!self.emptyValueMakeable(elem_ty, 0)) return false;
+        const empty_reg = (try self.genEmptyValueReg(elem_ty)) orelse return false;
+        const ptr_def = if (is_grow) "GrowVec_ptr" else "Vec_ptr";
+        const vec_receiver = try self.genVecOwnerReceiver(idx.target, hoisted_allocs);
+        const vec_reg = vec_receiver.reg;
+        const index_reg = try self.genExpr(idx.index, hoisted_allocs);
+        const data_reg = try self.newTmp();
+        const offset_reg = try self.newTmp();
+        const slot_reg = try self.newTmp();
+        self.outPrint("    {s} = load {s}+{s} as ptr\n", .{ data_reg, vec_reg, ptr_def }) catch return CodegenError.CodegenError;
+        self.outPrint("    {s} = mul {s}, {}\n", .{ offset_reg, index_reg, self.vecElementSlotSize(elem_ty) }) catch return CodegenError.CodegenError;
+        self.outPrint("    {s} = ptr_add {s}, {s}\n", .{ slot_reg, data_reg, offset_reg }) catch return CodegenError.CodegenError;
+        self.outPrint("    store {s}+0, {s} as u64\n", .{ slot_reg, empty_reg }) catch return CodegenError.CodegenError;
+        try self.emitRelease(slot_reg);
+        try self.emitRelease(offset_reg);
+        try self.emitRelease(data_reg);
+        if (self.indexResultNeedsRelease(idx.index)) try self.emitRelease(index_reg);
+        if (vec_receiver.release_reg) |release_reg| try self.emitRelease(release_reg);
+        if (vec_receiver.consume_reg) |consume_reg| try self.emitForgetMovedValue(consume_reg);
+        try self.emitForgetMovedValue(empty_reg);
+        return true;
+    }
+
+    /// 50156 C: prepare an index-place value for an aggregate /
+    /// branch-tail store. Take-qualifying places keep the shallow
+    /// register (the caller nulls the source slot after the store
+    /// via emitIndexTakeAfterStore); owning shapes without an empty
+    /// form fall back to the clone-on-extract materialization so
+    /// the aggregate never aliases the source slot.
+    fn prepareIndexTransferValue(self: *Codegen, expr: *ast.Node, reg: []const u8, hoisted_allocs: *const std.array_list.Managed([]const u8)) CodegenError![]const u8 {
+        if (expr.* != .index_expr) return reg;
+        if (self.indexTakeQualifies(expr)) return reg;
+        if (try self.cloneBorrowedHandleFieldValue(expr, reg, hoisted_allocs)) |cloned| return cloned;
+        return reg;
+    }
+
+    fn emitIndexTakeAfterStore(self: *Codegen, expr: *const ast.Node, hoisted_allocs: *const std.array_list.Managed([]const u8)) CodegenError!void {
+        if (!self.indexTakeQualifies(expr)) return;
+        _ = try self.emitIndexTakeNull(&expr.index_expr, hoisted_allocs);
     }
 
     fn markConsumedBinding(self: *Codegen, name: []const u8) CodegenError!void {
@@ -2546,7 +2754,7 @@ pub const Codegen = struct {
     /// its binding live, exactly as the plain release behaved (it
     /// never fired for identifiers). Scalar Copy payloads keep the
     /// plain temporary-release behavior.
-    fn releaseOrMarkMovedConstructorPayload(self: *Codegen, arg: *const ast.Node, value_reg: []const u8) CodegenError!void {
+    fn releaseOrMarkMovedConstructorPayloadInner(self: *Codegen, arg: *const ast.Node, value_reg: []const u8) CodegenError!void {
         if (self.tc.expr_types.get(arg)) |value_ty| {
             if (!self.typeIsCopyValue(value_ty)) {
                 try self.markConstructorMovedBinding(arg, value_reg);
@@ -2606,6 +2814,16 @@ pub const Codegen = struct {
             // register) and keep the no-release behavior.
             try self.emitRelease(value_reg);
         }
+    }
+
+    /// 50156 C: constructor payloads (Option/Result macros and enum
+    /// literals) are ownership transfers: after the payload
+    /// retirement above, a take-qualifying index payload nulls its
+    /// source slot so the source container drops only the empty
+    /// replacement.
+    fn releaseOrMarkMovedConstructorPayload(self: *Codegen, arg: *const ast.Node, value_reg: []const u8, hoisted_allocs: *const std.array_list.Managed([]const u8)) CodegenError!void {
+        try self.releaseOrMarkMovedConstructorPayloadInner(arg, value_reg);
+        try self.emitIndexTakeAfterStore(arg, hoisted_allocs);
     }
 
     fn rebindRefCellBorrowHandleOwners(self: *Codegen, src: []const u8, dst: []const u8) void {
@@ -12952,7 +13170,8 @@ pub const Codegen = struct {
         const last = block[block.len - 1];
         if (last.* != .expr_stmt) return CodegenError.CodegenError;
         const value_expr = last.expr_stmt;
-        const value_reg = try self.genExpr(value_expr, hoisted_allocs);
+        const raw_value_reg = try self.genExpr(value_expr, hoisted_allocs);
+        const value_reg = try self.prepareIndexTransferValue(value_expr, raw_value_reg, hoisted_allocs);
         const value_ty = self.tc.expr_types.get(value_expr) orelse return CodegenError.CodegenError;
         if (value_expr.* == .identifier and value_ty.* == .primitive) {
             // DEF-MANDEL: route through emitPrimitiveCopy — the inline
@@ -12964,6 +13183,9 @@ pub const Codegen = struct {
         } else {
             self.outPrint("    {s} = {s}\n", .{ target, value_reg }) catch return CodegenError.CodegenError;
         }
+        // 50156 C: null the source slot before block cleanups drop
+        // the source container.
+        try self.emitIndexTakeAfterStore(value_expr, hoisted_allocs);
 
         if (!stmtTerminates(last)) {
             if (self.tc.cleanups.get(last)) |list| {
@@ -12999,7 +13221,8 @@ pub const Codegen = struct {
         const last = block[block.len - 1];
         if (last.* != .expr_stmt) return CodegenError.CodegenError;
         const value_expr = last.expr_stmt;
-        const value_reg = try self.genExprWithExpectedTy(value_expr, target_ty, hoisted_allocs);
+        const raw_value_reg = try self.genExprWithExpectedTy(value_expr, target_ty, hoisted_allocs);
+        const value_reg = try self.prepareIndexTransferValue(value_expr, raw_value_reg, hoisted_allocs);
         const value_ty = self.tc.expr_types.get(value_expr) orelse return CodegenError.CodegenError;
 
         if (value_expr.* == .identifier and value_ty.* == .primitive) {
@@ -13013,6 +13236,9 @@ pub const Codegen = struct {
             self.outPrint("    store {s}+0, {s} as {s}\n", .{ target_ptr, value_reg, typeString(target_ty) }) catch return CodegenError.CodegenError;
         }
         try self.storeResultSlotTransferredValueState(target_ptr, value_reg, target_ty, callArgNeedsRelease(value_expr));
+        // 50156 C: null the source slot before block cleanups drop
+        // the source container.
+        try self.emitIndexTakeAfterStore(value_expr, hoisted_allocs);
 
         if (!stmtTerminates(last)) {
             if (self.tc.cleanups.get(last)) |list| {
@@ -15356,7 +15582,7 @@ pub const Codegen = struct {
     /// instead and retire the view temp. Method receivers and other
     /// read-only uses keep the in-place view semantics. Returns the
     /// clone register, or null when the shape does not apply.
-    fn cloneBorrowedHandleFieldValue(self: *Codegen, expr: *ast.Node, src: []const u8) CodegenError!?[]const u8 {
+    fn cloneBorrowedHandleFieldValue(self: *Codegen, expr: *ast.Node, src: []const u8, hoisted_allocs: *const std.array_list.Managed([]const u8)) CodegenError!?[]const u8 {
         // DEF-D5 (defect 5, go_fmt_sprintf + GosVal double-free): the
         // clone-on-extract rule also covers Vec index extraction
         // (`arg = args[k]`). An index read is non-consuming — the Vec
@@ -15370,6 +15596,16 @@ pub const Codegen = struct {
         // ownership-transfer point, same as field extraction.
         if (expr.* != .field_expr and expr.* != .index_expr and !self.isSmartPointerDerefExpr(expr)) return null;
         const result_ty = self.tc.expr_types.get(expr) orelse return null;
+        // 50156 C: a Vec/GrowVec whole-element place transfers by
+        // true take/replace instead of clone: the shallow register
+        // moves to the new owner and the source slot receives a
+        // fresh empty element, so the source container's later drop
+        // frees only the replacement (mirrors the borrowed-field
+        // take discipline). Shapes without an empty form keep the
+        // clone arms below.
+        if (expr.* == .index_expr and self.indexTakeQualifies(expr)) {
+            if (try self.emitIndexTakeNull(&expr.index_expr, hoisted_allocs)) return src;
+        }
         // DEF-AOF-EXIT69: the clone-on-extract rule is no longer limited
         // to borrow-rooted places. The checker treats field extraction
         // from an OWNED root as non-consuming too (the parent binding
@@ -16068,7 +16304,7 @@ pub const Codegen = struct {
                     // aliases the root's record. Shapes eligible for
                     // neither keep the historical raw pass.
                     if (!move_out and arg.* != .identifier and rootIdentifier(arg) != null) {
-                        if (try self.cloneBorrowedHandleFieldValue(arg, arg_reg)) |cloned| {
+                        if (try self.cloneBorrowedHandleFieldValue(arg, arg_reg, hoisted_allocs)) |cloned| {
                             const move_arg = std.fmt.allocPrint(self.allocator, "^{s}", .{cloned}) catch return CodegenError.OutOfMemory;
                             break :blk .{
                                 .reg = move_arg,
@@ -18337,7 +18573,7 @@ pub const Codegen = struct {
                     const val_reg = if (self.tc.takeReplaceSrc(let.value) != null)
                         raw_val_reg
                     else
-                        (try self.cloneBorrowedHandleFieldValue(let.value, raw_val_reg)) orelse raw_val_reg;
+                        (try self.cloneBorrowedHandleFieldValue(let.value, raw_val_reg, hoisted_allocs)) orelse raw_val_reg;
                     self.stack_alloc_bindings.put(let.name, {}) catch return CodegenError.OutOfMemory;
                     self.assigned_value_slots.put(let.name, {}) catch return CodegenError.OutOfMemory;
                     self.outPrint("    {s} = stack_alloc {}\n", .{ let.name, typeSize(let_ty) }) catch return CodegenError.CodegenError;
@@ -18473,7 +18709,7 @@ pub const Codegen = struct {
                     var val_reg = if (self.tc.takeReplaceSrc(let.value) != null)
                         raw_val_reg
                     else
-                        (try self.cloneBorrowedHandleFieldValue(let.value, raw_val_reg)) orelse raw_val_reg;
+                        (try self.cloneBorrowedHandleFieldValue(let.value, raw_val_reg, hoisted_allocs)) orelse raw_val_reg;
                     // TASK-106 N2: carry the "caller stack slot, no heap
                     // shell" marker onto the named binding so its scope
                     // exit does not free a stack slot as a heap cell.
@@ -18933,7 +19169,7 @@ pub const Codegen = struct {
                     const val_reg = if (self.tc.takeReplaceSrc(c.value) != null)
                         raw_val_reg
                     else
-                        (try self.cloneBorrowedHandleFieldValue(c.value, raw_val_reg)) orelse raw_val_reg;
+                        (try self.cloneBorrowedHandleFieldValue(c.value, raw_val_reg, hoisted_allocs)) orelse raw_val_reg;
                     self.stack_alloc_bindings.put(c.name, {}) catch return CodegenError.OutOfMemory;
                     self.assigned_value_slots.put(c.name, {}) catch return CodegenError.OutOfMemory;
                     self.outPrint("    {s} = stack_alloc {}\n", .{ c.name, typeSize(const_ty) }) catch return CodegenError.CodegenError;
@@ -19001,7 +19237,7 @@ pub const Codegen = struct {
                     var val_reg = if (self.tc.takeReplaceSrc(c.value) != null)
                         raw_val_reg
                     else
-                        (try self.cloneBorrowedHandleFieldValue(c.value, raw_val_reg)) orelse raw_val_reg;
+                        (try self.cloneBorrowedHandleFieldValue(c.value, raw_val_reg, hoisted_allocs)) orelse raw_val_reg;
                     if (self.sret_result_regs.remove(raw_val_reg)) {
                         self.sret_result_regs.put(c.name, {}) catch return CodegenError.OutOfMemory;
                     }
@@ -19326,7 +19562,16 @@ pub const Codegen = struct {
                         try self.genExpr(assign.value, hoisted_allocs);
                     // DEF-5 clone_on_extract: `u = b.field` through a
                     // borrow assigns a deep clone both phi arms own.
-                    const val_reg = (try self.cloneBorrowedHandleFieldValue(assign.value, raw_val_reg)) orelse raw_val_reg;
+                    // 50156 C: when the checker annotated a replace
+                    // source for this assignment, the post-store
+                    // emitReplaceSourceNullText performs the take
+                    // nulling; keep the raw register here so the
+                    // slot is nulled exactly once (mirrors the let
+                    // takeReplaceSrc priority).
+                    const val_reg = if (self.tc.assignReplaceSrc(stmt) != null)
+                        raw_val_reg
+                    else
+                        (try self.cloneBorrowedHandleFieldValue(assign.value, raw_val_reg, hoisted_allocs)) orelse raw_val_reg;
                     const stored_val_reg = if (assign.value.* == .move_expr and std.mem.startsWith(u8, val_reg, "^")) val_reg[1..] else val_reg;
                     const target_name = self.resolveBindingName(assign.target.identifier);
                     // REG-BR-6 move-out: the right-hand tail call claimed
@@ -19482,7 +19727,7 @@ pub const Codegen = struct {
                     if (self.async_pending_return_emitted) return;
                     // DEF-5 clone_on_extract: `return q.field` through a
                     // borrow hands the caller a deep clone it truly owns.
-                    val_reg = (try self.cloneBorrowedHandleFieldValue(v, raw_val_reg)) orelse raw_val_reg;
+                    val_reg = (try self.cloneBorrowedHandleFieldValue(v, raw_val_reg, hoisted_allocs)) orelse raw_val_reg;
                     result_extract_cloned = val_reg != null and !std.mem.eql(u8, val_reg.?, raw_val_reg);
                     // Form G: canonicalize the returned register to
                     // the function's declared return width (locally
@@ -20155,7 +20400,8 @@ pub const Codegen = struct {
                     const move_copied = try std.fmt.allocPrint(self.allocator, "^{s}", .{copied});
                     self.outPrint("    store {s}+{}, {s} as {s}\n", .{ target, layout.offset, move_copied, layout.ty_str }) catch return CodegenError.CodegenError;
                 } else {
-                    const raw_val_reg = try self.genExprWithExpectedTy(literal_field.value, field_ty, hoisted_allocs);
+                    const raw_val_reg0 = try self.genExprWithExpectedTy(literal_field.value, field_ty, hoisted_allocs);
+                    const raw_val_reg = try self.prepareIndexTransferValue(literal_field.value, raw_val_reg0, hoisted_allocs);
                     if (literal_field.value.* == .identifier and self.tc.literal_consumed_values.contains(literal_field.value)) {
                         // TEXT35-OWNERSHIP (DEF-TEXT-LITERAL-BORROW-
                         // CONSUME): same consuming store as the main
@@ -20179,6 +20425,7 @@ pub const Codegen = struct {
                         if (wrapped_reg) |wrapped| try self.emitRelease(wrapped);
                         if (self.structFieldTempNeedsRelease(literal_field.value, raw_val_reg)) try self.emitRelease(raw_val_reg);
                     }
+                    try self.emitIndexTakeAfterStore(literal_field.value, hoisted_allocs);
                 }
             }
             return;
@@ -20240,7 +20487,8 @@ pub const Codegen = struct {
                 // DEF-TEXT-TUPLE-PROJ-SUBWORD-OFFSET (xlvii): see the
                 // isDeepCopy arm above — tuple literals in a struct
                 // field build against the field's declared type.
-                const raw_val_reg = try self.genExprWithExpectedTy(value, decl_field.ty, hoisted_allocs);
+                const raw_val_reg0 = try self.genExprWithExpectedTy(value, decl_field.ty, hoisted_allocs);
+                const raw_val_reg = try self.prepareIndexTransferValue(value, raw_val_reg0, hoisted_allocs);
                 if (value.* == .identifier and self.tc.literal_consumed_values.contains(value)) {
                     // TEXT35-OWNERSHIP (DEF-TEXT-LITERAL-BORROW-CONSUME):
                     // the checker consumed this binding into the literal
@@ -20265,14 +20513,17 @@ pub const Codegen = struct {
                     if (wrapped_reg) |wrapped| try self.emitRelease(wrapped);
                     if (self.structFieldTempNeedsRelease(value, raw_val_reg)) try self.emitRelease(raw_val_reg);
                 }
+                try self.emitIndexTakeAfterStore(value, hoisted_allocs);
             } else if (transfer.isMove()) {
                 // DEF-TEXT-TUPLE-PROJ-SUBWORD-OFFSET (xlvii): see the
                 // isDeepCopy arm above — tuple literals in a struct
                 // field build against the field's declared type.
-                const val_reg = try self.genExprWithExpectedTy(value, decl_field.ty, hoisted_allocs);
+                const val_reg0 = try self.genExprWithExpectedTy(value, decl_field.ty, hoisted_allocs);
+                const val_reg = try self.prepareIndexTransferValue(value, val_reg0, hoisted_allocs);
                 const move_reg = if (std.mem.startsWith(u8, val_reg, "^")) val_reg else try std.fmt.allocPrint(self.allocator, "^{s}", .{val_reg});
                 self.outPrint("    store {s}+{}, {s} as {s}\n", .{ target, layout.offset, move_reg, layout.ty_str }) catch return CodegenError.CodegenError;
                 try self.markMovedExprBinding(value, val_reg);
+                try self.emitIndexTakeAfterStore(value, hoisted_allocs);
             } else unreachable;
         }
     }
@@ -20345,6 +20596,7 @@ pub const Codegen = struct {
             }
             const elem_expected: ?*const ast.Type = if (eff_ty.* == .tuple) eff_ty else null;
             var val_reg = try self.genExprWithExpectedTy(elem, elem_expected, hoisted_allocs);
+            val_reg = try self.prepareIndexTransferValue(elem, val_reg, hoisted_allocs);
             // DEF-ARR-CTOR-COPY: a Copy aggregate element taken from a
             // live binding must be materialised into an array-owned
             // copy before the store (same contract as
@@ -20414,6 +20666,7 @@ pub const Codegen = struct {
                     try self.emitRelease(val_reg);
                 }
             }
+            try self.emitIndexTakeAfterStore(elem, hoisted_allocs);
         }
     }
 
@@ -20489,6 +20742,7 @@ pub const Codegen = struct {
             const elem_ty_str = typeString(arr.elem);
             for (0..arr.len) |i| {
                 var slot_reg = try self.genExpr(lit.value, hoisted_allocs);
+                slot_reg = try self.prepareIndexTransferValue(lit.value, slot_reg, hoisted_allocs);
                 // DEF-ARR-CTOR-COPY (repeat form): [binding; N] with a
                 // Copy aggregate binding aliased the one record into
                 // every slot; materialise a fresh array-owned copy
@@ -20539,6 +20793,7 @@ pub const Codegen = struct {
                         try self.emitRelease(slot_reg);
                     }
                 }
+                try self.emitIndexTakeAfterStore(lit.value, hoisted_allocs);
             }
         }
     }
@@ -20626,7 +20881,8 @@ pub const Codegen = struct {
         for (lit.elements, 0..) |elem, i| {
             const layout = tupleFieldLayout(tuple, i) orelse return CodegenError.CodegenError;
             const elem_expected: ?*const ast.Type = if (use_expected) tuple.elems[i] else null;
-            const val_reg = try self.genExprWithExpectedTy(elem, elem_expected, hoisted_allocs);
+            const raw_val_reg = try self.genExprWithExpectedTy(elem, elem_expected, hoisted_allocs);
+            const val_reg = try self.prepareIndexTransferValue(elem, raw_val_reg, hoisted_allocs);
             // (lxi) DEF-TUPLE-COPY-EMIT, form A (R1439 9-0): a Copy
             // element taken from an existing binding must be
             // materialized into a fresh cell before the store. The
@@ -20716,6 +20972,7 @@ pub const Codegen = struct {
                 // arm; mirror it here under the same predicate.
                 try self.emitRelease(val_reg);
             }
+            try self.emitIndexTakeAfterStore(elem, hoisted_allocs);
         }
     }
 
@@ -20749,7 +21006,8 @@ pub const Codegen = struct {
             }
             const value = literal_value orelse return CodegenError.CodegenError;
             const layout = enumFieldLayout(variant, field.name) orelse return CodegenError.CodegenError;
-            const val_reg = try self.genExpr(value, hoisted_allocs);
+            const val_reg0 = try self.genExpr(value, hoisted_allocs);
+            const val_reg = try self.prepareIndexTransferValue(value, val_reg0, hoisted_allocs);
             self.outPrint("    store {s}+{}, {s} as {s}\n", .{ target, layout.offset, val_reg, layout.ty_str }) catch return CodegenError.CodegenError;
             // DEF-TEXT31-ENUM-WRAP-TEMP: the payload is stored into the
             // fresh enum object, so ownership transfers exactly as in
@@ -20758,7 +21016,7 @@ pub const Codegen = struct {
             // Without it, a fresh payload temp (e.g. a Copy struct
             // literal in `return Wrap::Val(Pod { .. })`) stayed live at
             // function exit (MemoryLeak 1012, tmp_28 in acl_mk_wrap).
-            try self.releaseOrMarkMovedConstructorPayload(value, val_reg);
+            try self.releaseOrMarkMovedConstructorPayload(value, val_reg, hoisted_allocs);
             if (self.consumed_bindings.contains(val_reg)) try self.transferGuardMetadata(target, val_reg);
         }
     }
@@ -23989,10 +24247,11 @@ pub const Codegen = struct {
                 }
                 if (lowering_rules.isOptionSomeCall(call)) {
                     if (call.args.len != 1) return CodegenError.CodegenError;
-                    const value_reg = try self.genExpr(call.args[0], hoisted_allocs);
+                    const value_reg0 = try self.genExpr(call.args[0], hoisted_allocs);
+                    const value_reg = try self.prepareIndexTransferValue(call.args[0], value_reg0, hoisted_allocs);
                     const reg = try self.newTmp();
                     self.outPrint("    EXPAND OPTION_NEW_SOME {s}, {s}\n", .{ reg, value_reg }) catch return CodegenError.CodegenError;
-                    try self.releaseOrMarkMovedConstructorPayload(call.args[0], value_reg);
+                    try self.releaseOrMarkMovedConstructorPayload(call.args[0], value_reg, hoisted_allocs);
                     if (self.consumed_bindings.contains(value_reg)) try self.transferGuardMetadata(reg, value_reg);
                     return reg;
                 }
@@ -24004,19 +24263,21 @@ pub const Codegen = struct {
                 }
                 if (lowering_rules.isResultOkCall(call)) {
                     if (call.args.len != 1) return CodegenError.CodegenError;
-                    const value_reg = try self.genExpr(call.args[0], hoisted_allocs);
+                    const value_reg0 = try self.genExpr(call.args[0], hoisted_allocs);
+                    const value_reg = try self.prepareIndexTransferValue(call.args[0], value_reg0, hoisted_allocs);
                     const reg = try self.newTmp();
                     self.outPrint("    EXPAND RESULT_NEW_OK {s}, {s}\n", .{ reg, value_reg }) catch return CodegenError.CodegenError;
-                    try self.releaseOrMarkMovedConstructorPayload(call.args[0], value_reg);
+                    try self.releaseOrMarkMovedConstructorPayload(call.args[0], value_reg, hoisted_allocs);
                     if (self.consumed_bindings.contains(value_reg)) try self.transferGuardMetadata(reg, value_reg);
                     return reg;
                 }
                 if (lowering_rules.isResultErrCall(call)) {
                     if (call.args.len != 1) return CodegenError.CodegenError;
-                    const value_reg = try self.genExpr(call.args[0], hoisted_allocs);
+                    const value_reg0 = try self.genExpr(call.args[0], hoisted_allocs);
+                    const value_reg = try self.prepareIndexTransferValue(call.args[0], value_reg0, hoisted_allocs);
                     const reg = try self.newTmp();
                     self.outPrint("    EXPAND RESULT_NEW_ERR {s}, {s}\n", .{ reg, value_reg }) catch return CodegenError.CodegenError;
-                    try self.releaseOrMarkMovedConstructorPayload(call.args[0], value_reg);
+                    try self.releaseOrMarkMovedConstructorPayload(call.args[0], value_reg, hoisted_allocs);
                     if (self.consumed_bindings.contains(value_reg)) try self.transferGuardMetadata(reg, value_reg);
                     return reg;
                 }
