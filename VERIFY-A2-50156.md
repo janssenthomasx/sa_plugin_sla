@@ -39,3 +39,31 @@
 - 49845 全量 55 探针未跑（仅 12 样本）；全语料回归未跑。
 - e05 match 消费缺口未修（见残余）；SAB 镜像未做（同 C 阶段保留项）。
 - 未推送、未动 master：A2 三提交与本 docs 提交只在本树本地，待 muse 核验裁定落地。
+
+## e05 补段（muse 50737，2026-12-13 01:45–04:30 CST）
+
+muse 50737 裁定：e05 补段修 match 二次，绿后 C+A 整栈落地 master 报头。
+
+### 修复点（src/type_checker.zig）
+
+- `consumeMatchScrutinee`：match 任一 case 以具名绑定提取 owning payload 时，在 case 状态快照之前消费 scrutinee place——根标识符走 `consumeBinding`，字段/索引 place 走 `commitFieldMove`（已消费则 UseAfterMove）；borrow 根、Copy payload、wildcard 绑定不消费。Option/Result 路径与用户 enum 路径同规。第二次 match（或其后任何读）同一 scrutinee 即 UseAfterMove。
+- `Symbol.match_shell_cleanup`：payload 提取后 scrutinee 壳寄存器仍活，cleanup 收集原按 `state == .active` 过滤会排除已消费的 scrutinee，致壳无人释放（f06 首验 MemoryLeak trap 1012）。补丁在消费 scrutinee 时置位该标志，9 处 cleanup 收集（block/fn_exit/return/break/try/await/macro-try/case）纳入标志符号，壳按基线口径在 cleanup 释放；state 仍为 .consumed 保 UseAfterMove。
+
+### 构建与定向复验
+
+- 首编（仅 consumeMatchScrutinee，sla 159193058 sha 7993ba10，02:40 rc=0）：e05 转 REJECT-UseAfterMove，f06 回归 MemoryLeak 1012（register r Active at exit）。
+- 二编（加 match_shell_cleanup，sla 159198072 sha c7e95ea0，02:50 rc=0）：e05 check_rc=0 test_rc=1 REJECT-UseAfterMove；f06 check_rc=0 test_rc=0 PASS。日志 logs/e05_match_twice_fixed.e05fix2-test.log、logs/f06_match_once_control.e05fix2-test.log。
+
+### 全量回归（二编构建）
+
+- A2 matrix 59 例重跑（logs/matrix-e05fix-all.log）：PASS 43 / REJECT-UseAfterMove 15 / SYNTAX 1（d18 无效探针不变）。与 A2 分类逐例对照仅一处翻转：e05 SIGNAL→REJECT-UseAfterMove；其余 58 例分类不变，SIGNAL 清零。
+- 49845 match 全量 55 探针（logs/match-e05fix-all.log）：PASS 50；p06_scrutinee_reuse 由基线 PASS 转 REJECT-UseAfterMove——该探针即「match 后再 match 同一 scrutinee」，属本段预期语义收紧（与 e05 同形），非回归；p05/p07 SYNTAX（基线探针语法误写）、t03 panic code=8302（基线设计）、u09 OTHER（基线同错），与 49845 RESULT 的 OTHER 4 一致，无新增失败。
+- 49959 const c01–c17：PASS 6 / REJECT 11，与 A2 逐例一致（logs/const-matrix-a2.log 本轮重跑）。
+- borrow 矩阵 14/14（pass=14 fail=0），t110 form1/form3/form4 rc=0、neg rc=1 UseAfterMove（logs/borrow-matrix-a2.log 本轮重跑）。
+- zig test：446/449，3 失败与基线同名（sla sab backend lowers typed vec index directly、shared result generic inner types、sla test single-field struct element field store），无新增失败名（logs/zigtest-a2.log 本轮重跑，04:28 收）。
+
+### 保留项更新
+
+- e05 残余已关；49845 全量 55 已跑（原保留项解除）。
+- d18 无效探针、SAB 镜像保留项不变。
+- 本段提交后按 muse 50737 令 C+A 整栈 FF 落地 master 并 ls-remote 核头，落地头号见报 muse 记录。
