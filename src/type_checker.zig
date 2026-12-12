@@ -11599,7 +11599,13 @@ pub const TypeChecker = struct {
                 return ty;
             },
             .index_expr => |idx| {
-                const target_ty = try self.checkExpr(idx.target, scope);
+                // 50156 A2: the index target is a place base, like a
+                // field base: suppress the whole-owner guard while
+                // checking it so a disjoint index (`(v[0], v[1])`)
+                // is not rejected for an earlier sibling take; the
+                // index place guard below still rejects a consumed
+                // index place itself (e03 vs e04).
+                const target_ty = try self.checkFieldBase(idx.target, scope);
                 // SEG1 (cxxxvii): a moved sub-position may not be read
                 // through an index either (`let x = arr[0]` followed by
                 // `arr[0][0]`). Run this after checking the base so a
