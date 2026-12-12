@@ -12622,13 +12622,25 @@ pub const TypeChecker = struct {
                 // rejects the write itself with UseAfterMove (u03 loop
                 // take+pushback). A bare identifier receiver keeps
                 // whole-binding state machinery and is not cleared.
+                const push_ident_recv = std.mem.eql(u8, call.func_name, "push") and call.args.len == 2 and call.args[0].* == .identifier;
                 if (std.mem.eql(u8, call.func_name, "push") and call.args.len == 2) {
                     if (self.placeOfExpr(call.args[0])) |recv_place| {
                         if (recv_place.segs.len > 0) self.clearFieldMovesForPlace(scope, recv_place);
                     }
                 }
                 if (call.args.len > 0) {
-                    const recv_ty = try self.checkExpr(call.args[0], scope);
+                    // 50156 A2: a push on a partially moved owner is a
+                    // mutating write, not a by-value whole use: check
+                    // the identifier receiver as a place base so the
+                    // whole-owner guard does not reject the write,
+                    // while the consumed index places stay consumed
+                    // for plain reads (c04 read-back still rejects).
+                    if (push_ident_recv) self.checking_place_base += 1;
+                    const recv_ty = self.checkExpr(call.args[0], scope) catch |err| {
+                        if (push_ident_recv) self.checking_place_base -= 1;
+                        return err;
+                    };
+                    if (push_ident_recv) self.checking_place_base -= 1;
                     if (optionInnerType(recv_ty)) |inner_ty| {
                         if (lowering_rules.isOptionQueryCall(call)) {
                             if (call.args.len != 1) return TypeError.InvalidArgsCount;
@@ -13289,7 +13301,16 @@ pub const TypeChecker = struct {
 
                 if (std.mem.eql(u8, call.func_name, "push")) {
                     if (call.args.len != 2) return TypeError.InvalidArgsCount;
-                    const recv_ty = try self.checkExpr(call.args[0], scope);
+                    // 50156 A2: same place-base suppression as the
+                    // generic receiver check for identifier receivers,
+                    // so this re-check does not re-trip the
+                    // whole-owner guard the write must bypass.
+                    if (push_ident_recv) self.checking_place_base += 1;
+                    const recv_ty = self.checkExpr(call.args[0], scope) catch |err| {
+                        if (push_ident_recv) self.checking_place_base -= 1;
+                        return err;
+                    };
+                    if (push_ident_recv) self.checking_place_base -= 1;
                     const elem_ty = lowering_rules.vecLikeElementType(recv_ty) orelse return TypeError.TypeMismatch;
                     const arg_ty = try self.checkExpr(call.args[1], scope);
                     if (!self.typesEqual(elem_ty, arg_ty)) return TypeError.TypeMismatch;
