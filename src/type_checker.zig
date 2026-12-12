@@ -2750,10 +2750,12 @@ pub const TypeChecker = struct {
     /// build passed and the later read dereferenced freed storage.
     ///
     /// Ownership-carrying values are moves. Copy / borrow-like values and
-    /// freshly constructed values have no source place to consume. Vec /
-    /// Slice / GrowVec element reads stay clones (R1394 and the index-place
-    /// ruling); only an array element is an owned sub-position whose let
-    /// read is a shallow copy-as-move.
+    /// freshly constructed values have no source place to consume.
+    /// 50156 A1: a Vec / GrowVec index whole-element read consumes that
+    /// index place exactly like an array element (the former clone
+    /// exemption is removed); a second take of the same index place is
+    /// UseAfterMove. Out of borrowed content an index place is a take
+    /// (see below), while a pure field place keeps the strict rejection.
     fn consumeAggregatePlace(
         self: *TypeChecker,
         scope: *Scope,
@@ -2763,10 +2765,6 @@ pub const TypeChecker = struct {
     ) TypeError!void {
         if (!self.literalFieldOwnsHandles(value_ty, 0)) return;
         if (!nodeHasPlaceShape(value)) return;
-        if (value.* == .index_expr) {
-            const target_ty = self.expr_types.get(value.index_expr.target) orelse return;
-            if (arrayType(target_ty) == null) return;
-        }
         const place = self.placeOfExpr(value) orelse {
             self.setError("FieldMoveUnmodelledPlace: {s} receives a place whose projection cannot be modelled precisely; refusing to accept a possibly-untracked by-value field move", .{moved_by});
             return TypeError.CompileError;
@@ -2780,6 +2778,23 @@ pub const TypeChecker = struct {
         }
         if (scope.lookup(place.root)) |sym| {
             if (isBorrowLikeType(sym.ty)) {
+                // 50156 A1: an index whole-element place (or any place
+                // carrying an index segment) out of borrowed content is
+                // a take, not a move out from under the borrow: the slot
+                // is refilled with a fresh empty handle by codegen, so
+                // the place is NOT recorded as consumed; recording
+                // take_replace_src keeps checker, codegen and the SAB
+                // mirror in agreement. A live borrow of the place still
+                // rejects, and a pure field place keeps the V12 strict
+                // rejection below.
+                if (placeHasIndexSeg(place)) {
+                    if (self.liveFieldBorrowConflict(scope, place)) |conflict| {
+                        self.setError("BorrowUseAfterInvalidation: {s} moves `{s}` while `{s}` is still borrowed by `{s}`", .{ moved_by, self.fieldPlaceDesc(place), self.fieldPlaceDesc(conflict.place), conflict.borrower });
+                        return TypeError.BorrowUseAfterInvalidation;
+                    }
+                    self.take_replace_src.put(value, value) catch return TypeError.OutOfMemory;
+                    return;
+                }
                 self.setError("BorrowUseAfterInvalidation: {s} cannot move `{s}` out of borrowed content", .{ moved_by, self.fieldPlaceDesc(place) });
                 return TypeError.BorrowUseAfterInvalidation;
             }
@@ -2852,12 +2867,17 @@ pub const TypeChecker = struct {
     }
 
     /// (cxlviii) shapes that have a canonical empty in-place default and
-    /// therefore qualify for take/replace. A bare index read, a Copy or
-    /// plain struct value, and a borrowed/Copy type do not move buffers
-    /// and must not earn a replacement.
+    /// therefore qualify for take/replace. A Copy or plain struct value
+    /// and a borrowed/Copy type do not move buffers and must not earn a
+    /// replacement. 50156 A2: a pure index whole-element read `v[i]` of
+    /// an owning element qualifies too; consumeLetPlace still requires
+    /// an index segment, an unconsumed place, no live borrow and a
+    /// borrowed root before it records a take, and an owned root falls
+    /// through to consumeAggregatePlace, which now consumes the index
+    /// place.
     fn valueAssignableToBorrowedFieldTake(value: *const ast.Node) bool {
         return switch (value.*) {
-            .field_expr => true,
+            .field_expr, .index_expr => true,
             else => false,
         };
     }
