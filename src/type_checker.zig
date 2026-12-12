@@ -2804,6 +2804,19 @@ pub const TypeChecker = struct {
             return TypeError.BorrowUseAfterInvalidation;
         }
         try self.commitFieldMove(scope, place, moved_by);
+        // 50156 A2: an owned index-carrying place whose value has a
+        // canonical empty handle (String/Vec/GrowVec) transfers by
+        // true take/replace at let/const sites, exactly like the
+        // borrowed-root take above and the pure-index C arm: codegen
+        // refills the source slot with the empty handle, so a later
+        // push writeback appends to the empty slot instead of the
+        // pre-move value (u03). The consumed record above still
+        // rejects plain reads of the place until a write (assign or
+        // push) reinitializes it. Pure field places keep the strict
+        // clone+reject discipline (V12 unchanged).
+        if (placeHasIndexSeg(place) and (isStringType(value_ty) or vecElementType(value_ty) != null or lowering_rules.growVecElementType(value_ty) != null)) {
+            self.take_replace_src.put(value, value) catch return TypeError.OutOfMemory;
+        }
     }
 
     /// Borrow-fix (muse 49763): does this place path cross an index
@@ -12594,6 +12607,20 @@ pub const TypeChecker = struct {
                     return ret;
                 }
 
+                // 50156 A2: push is a write into the receiver place
+                // (it reinitializes/grows the slot, whose runtime value
+                // after a take is the fresh empty handle), so mirror
+                // the assign write-side discipline and clear the
+                // place's consumed record before the generic receiver
+                // check below -- otherwise the field/index read guard
+                // rejects the write itself with UseAfterMove (u03 loop
+                // take+pushback). A bare identifier receiver keeps
+                // whole-binding state machinery and is not cleared.
+                if (std.mem.eql(u8, call.func_name, "push") and call.args.len == 2) {
+                    if (self.placeOfExpr(call.args[0])) |recv_place| {
+                        if (recv_place.segs.len > 0) self.clearFieldMovesForPlace(scope, recv_place);
+                    }
+                }
                 if (call.args.len > 0) {
                     const recv_ty = try self.checkExpr(call.args[0], scope);
                     if (optionInnerType(recv_ty)) |inner_ty| {
