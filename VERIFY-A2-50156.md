@@ -30,12 +30,12 @@
 ## 回归（同构建 b12a19a3）
 
 - 49845 match 样本 12 例全 PASS（logs/match-sample-a2.log，sha256 3273dd3a826d4e4bc2b70441446ea850d0606f20e36962733dbaea5b6c3bb0c5；p10/q01/q10/r01/r02/r04/r05/r08/q11/q02/r03/r06）。49845 全量 55 探针未跑。
-- 49959 const c01–c17：PASS 6（c07/c08/c12/c13/c16/c17 对照与仅用目标形）、REJECT-UseAfterMove 11（c01–c06/c09/c10/c11/c14/c15，const 别名后读源/双取拒绝，符合 const 消费纪律；logs/const-matrix-a2.log sha256 ffb14abc434151ed222480795caf553c3da1567ac814a409eb8bc9587034da72，c01–c03 见 logs/const-a2-runner.out）。
+- 49959 const c01–c17：PASS 6（c07/c08/c12/c13/c16/c17 对照与仅用目标形）、REJECT-UseAfterMove 11（c01–c06/c09/c10/c11/c14/c15，const 别名后读源/双取拒绝，符合 const 消费纪律；logs/const-matrix-a2.log sha256 ffb14abc434151ed222480795caf553c3da1567ac814a409eb8bc9587034da72）。与 49959 预期两处翻转、均为 C+A 语义收紧/恢复而非回归：c04（const 取 v[0] 后读源 v[0]）由 rc=0 转 REJECT（A1 索引消费后读源拒绝，C 运行时槽已取空、原断言 v[0]=="x1" 在新语义下本不成立）；c13（const w=h.v 后 h.v.push）由 rc=1 转 PASS（A2 push 写回恢复清位，const 克隆使 w 独立、push 恢复 h.v，运行时断言全过）。
 - borrow 矩阵 14/14 符合 EXPECTATIONS-C（pass=14 fail=0）；t110 四探针 form1/form3/form4 rc=0、neg-owned-field-uam rc=1 UseAfterMove，符合预期（logs/borrow-matrix-a2.log，sha256 67f7fa0b5b5659a642cb5621b3171af0a2840ec22129ce632200d45be917869f）。
 
 ## 本轮未覆盖（保留项）
 
-- zig test 未跑：muse 50649 暂停新开重构建，本轮未新起；待 muse 解暂停后与基线同名对比。
+- zig test 已跑（01:04:09 起、01:35:49 收，unset SLA_NO_FRESHNESS_CACHE，logs/zigtest-a2.log sha256 e07ffd954b9dcf430b65128218d72eeb3a695433c14460e0bd43d0ddc19a60a6）：446/449 通过，3 失败与基线同名（sla sab backend lowers typed vec index directly、shared result generic inner types、sla test single-field struct element field store），无新增失败名。（本节为 01:38 交卷后补正：交卷时误报未跑，实为已跑完。）
 - 49845 全量 55 探针未跑（仅 12 样本）；全语料回归未跑。
 - e05 match 消费缺口未修（见残余）；SAB 镜像未做（同 C 阶段保留项）。
 - 未推送、未动 master：A2 三提交与本 docs 提交只在本树本地，待 muse 核验裁定落地。
