@@ -69,6 +69,14 @@ pub const Symbol = struct {
     // literal fill instead of leaking the backends' divergent behavior
     // (SA-text silent aliasing vs SAB's UseAfterMove 1009 trap).
     consumed_by_literal: ?[]const u8 = null,
+    // 50156 e05: this binding was consumed as a match scrutinee
+    // whose owning payload a case binding extracted. The state
+    // stays .consumed so later reads are UseAfterMove, but payload
+    // extraction leaves the scrutinee shell register live, so
+    // cleanup collection must still retire it (baseline cleanup
+    // released the shell at scope exit; excluding it leaks the
+    // register, trap 1012).
+    match_shell_cleanup: bool = false,
     // F2-A arena batch (C1): ownership-domain label of this binding.
     // 0 is the ordinary heap domain; a nonzero id names the arena block
     // (or @arena function body) the binding was declared in. The label
@@ -612,6 +620,32 @@ pub const TypeChecker = struct {
         }
         sym.state = .consumed;
         sym.consumed_by_call = null;
+    }
+
+    /// 50156 e05: match extracts the payload handle out of the
+    /// scrutinee place. When any case binds an owning payload by
+    /// name, the scrutinee place is consumed before the case
+    /// snapshots are taken, so every case starts from the consumed
+    /// state and a second match (or any later read) of the same
+    /// scrutinee is UseAfterMove. Copy / wildcard payloads and
+    /// borrow-root scrutinees transfer nothing and do not consume.
+    fn consumeMatchScrutinee(self: *TypeChecker, scope: *Scope, val_expr: *const ast.Node, owns_payload: bool) TypeError!void {
+        if (!owns_payload) return;
+        if (val_expr.* == .borrow_expr) return;
+        const place = self.placeOfExpr(val_expr) orelse return;
+        const sym = scope.lookup(place.root) orelse return;
+        if (isBorrowLikeType(sym.ty)) return;
+        for (place.segs) |seg| {
+            if (std.mem.eql(u8, seg, "@")) return;
+        }
+        if (place.segs.len == 0) {
+            if (self.typeIsCopyValue(sym.ty)) return;
+            try self.consumeBinding(scope, place.root, sym, "match scrutinee");
+            sym.match_shell_cleanup = true;
+            return;
+        }
+        if (self.fieldPlaceConsumed(scope, place)) return TypeError.UseAfterMove;
+        try self.commitFieldMove(scope, place, "match scrutinee");
     }
 
     /// DEF-ARC-DROP: Box/Rc/Arc constructor calls store their
@@ -4340,7 +4374,7 @@ pub const TypeChecker = struct {
         var current: ?*Scope = scope;
         while (current) |frame| : (current = frame.parent) {
             for (frame.symbols.values()) |*sym| {
-                if (sym.state != .active or isInternalSymbol(sym.name)) continue;
+                if ((sym.state != .active and !sym.match_shell_cleanup) or isInternalSymbol(sym.name)) continue;
                 if (self.functionExitBindingEscapes(scope, future_expr, sym.name)) continue;
                 // issue013: skip borrowed source that was aliased.
                 if (self.issue013SkipApplies(scope, sym)) continue;
@@ -6431,7 +6465,7 @@ pub const TypeChecker = struct {
                     var cleanup_list = self.cleanups.get(last_stmt) orelse std.array_list.Managed([]const u8).init(self.allocator);
                     var recorded = false;
                     for (case_scope.symbols.values()) |*sym| {
-                        if (sym.state == .active and !isInternalSymbol(sym.name)) {
+                        if ((sym.state == .active or sym.match_shell_cleanup) and !isInternalSymbol(sym.name)) {
                             if (sym.ty.* == .primitive and sym.ty.primitive == .raw_ptr) continue;
                             if (self.issue013SkipApplies(case_scope, sym)) continue;
                             try cleanup_list.append(sym.name);
@@ -9708,7 +9742,7 @@ pub const TypeChecker = struct {
         try self.computeDropTaint(test_decl.body);
 
         for (scope.symbols.values()) |*sym| {
-            if (sym.state == .active and !isInternalSymbol(sym.name)) {
+            if ((sym.state == .active or sym.match_shell_cleanup) and !isInternalSymbol(sym.name)) {
                 sym.state = .consumed;
             }
         }
@@ -9793,7 +9827,7 @@ pub const TypeChecker = struct {
         // For parameters/locals remaining active at function exit, compile-time checklist forces release.
         var fn_exit_cleanup_list = std.array_list.Managed([]const u8).init(self.allocator);
         for (scope.symbols.values()) |*sym| {
-            if (sym.state == .active and !isInternalSymbol(sym.name)) {
+            if ((sym.state == .active or sym.match_shell_cleanup) and !isInternalSymbol(sym.name)) {
                 if (isPrimitiveType(func.ret_ty, .void_type)) {
                     // If it returns void, we can auto-release.
                     // The auto-release must be materialised for codegen: the
@@ -9856,7 +9890,7 @@ pub const TypeChecker = struct {
         // markers so generated SA does not leave pointer locals Active at exit.
         var cleanup_list = std.array_list.Managed([]const u8).init(self.allocator);
         for (scope.symbols.values()) |*sym| {
-            if (sym.state == .active and !isInternalSymbol(sym.name)) {
+            if ((sym.state == .active or sym.match_shell_cleanup) and !isInternalSymbol(sym.name)) {
                 // Block-local borrows still need lexical end cleanups so codegen can
                 // release tracked borrow handles such as RefCell shared/mut borrows.
                 if (sym.ty.* == .primitive and sym.ty.primitive == .raw_ptr) continue;
@@ -10724,7 +10758,7 @@ pub const TypeChecker = struct {
                 var curr: ?*Scope = scope;
                 while (curr) |s| {
                     for (s.symbols.values()) |*sym| {
-                        if (sym.state == .active and !isInternalSymbol(sym.name)) {
+                        if ((sym.state == .active or sym.match_shell_cleanup) and !isInternalSymbol(sym.name)) {
                             if (ret.value) |val| {
                                 if (self.functionExitBindingEscapes(scope, val, sym.name)) continue;
                             }
@@ -10819,7 +10853,7 @@ pub const TypeChecker = struct {
                 var curr: ?*Scope = scope;
                 while (curr) |s| {
                     for (s.symbols.values()) |*sym| {
-                        if (sym.state == .active and !isInternalSymbol(sym.name)) {
+                        if ((sym.state == .active or sym.match_shell_cleanup) and !isInternalSymbol(sym.name)) {
                             // issue013: skip borrowed source that was aliased.
                             if (self.issue013SkipApplies(scope, sym)) continue;
                             try cleanup_list.append(sym.name);
@@ -13752,7 +13786,7 @@ pub const TypeChecker = struct {
                         var current: ?*Scope = scope;
                         while (current) |frame| {
                             for (frame.symbols.values()) |*sym| {
-                                if (sym.state != .active or isInternalSymbol(sym.name) or propagated_args.contains(sym.name)) continue;
+                                if ((sym.state != .active and !sym.match_shell_cleanup) or isInternalSymbol(sym.name) or propagated_args.contains(sym.name)) continue;
                                 try cleanup.append(sym.name);
                             }
                             current = frame.parent;
@@ -14248,6 +14282,26 @@ pub const TypeChecker = struct {
                     val_ty = inferred;
                 }
                 if (optionInnerType(val_ty) != null or resultOkType(val_ty) != null) {
+                    // 50156 e05: consume the scrutinee place when a
+                    // case binds an owning payload by name.
+                    var match_owns_payload = false;
+                    for (mat.cases) |case| {
+                        if (case.pattern.bindings.len != 1) continue;
+                        if (std.mem.eql(u8, case.pattern.bindings[0], "_")) continue;
+                        const payload_ty: ?*ast.Type = blk: {
+                            if (optionInnerType(val_ty)) |inner_ty| {
+                                if (std.mem.eql(u8, case.pattern.variant_name, "Some")) break :blk inner_ty;
+                                break :blk null;
+                            }
+                            if (std.mem.eql(u8, case.pattern.variant_name, "Ok")) break :blk resultOkType(val_ty);
+                            if (std.mem.eql(u8, case.pattern.variant_name, "Err")) break :blk resultErrType(val_ty);
+                            break :blk null;
+                        };
+                        if (payload_ty) |pty| {
+                            if (self.literalFieldOwnsHandles(pty, 0)) match_owns_payload = true;
+                        }
+                    }
+                    try self.consumeMatchScrutinee(scope, mat.val, match_owns_payload);
                     var saved_states = try self.saveScopeStates(scope);
                     defer saved_states.deinit();
                     var live_states = std.array_list.Managed(std.StringHashMap(ValueState)).init(self.allocator);
@@ -14310,6 +14364,19 @@ pub const TypeChecker = struct {
 
                 if (val_ty.* != .user_defined) return TypeError.TypeMismatch;
                 const decl = self.enums.get(val_ty.user_defined.name) orelse return TypeError.NotAStruct;
+
+                // 50156 e05: same scrutinee consumption for user
+                // enums with an owning named payload binding.
+                var match_owns_payload = false;
+                for (mat.cases) |case| {
+                    const variant = findEnumVariant(decl, case.pattern.variant_name) orelse continue;
+                    if (case.pattern.bindings.len != variant.fields.len) continue;
+                    for (case.pattern.bindings, variant.fields) |binding, field| {
+                        if (std.mem.eql(u8, binding, "_")) continue;
+                        if (self.literalFieldOwnsHandles(field.ty, 0)) match_owns_payload = true;
+                    }
+                }
+                try self.consumeMatchScrutinee(scope, mat.val, match_owns_payload);
 
                 var saved_states = try self.saveScopeStates(scope);
                 defer saved_states.deinit();
@@ -14404,7 +14471,7 @@ pub const TypeChecker = struct {
                     var curr: ?*Scope = scope;
                     while (curr) |s| {
                         for (s.symbols.values()) |*sym| {
-                            if (sym.state == .active and !isInternalSymbol(sym.name)) {
+                            if ((sym.state == .active or sym.match_shell_cleanup) and !isInternalSymbol(sym.name)) {
                                 if (exprUsesIdentifierValue(trye.expr, sym.name)) continue;
                                 try try_cleanup.append(sym.name);
                             }
@@ -14424,7 +14491,7 @@ pub const TypeChecker = struct {
                     var curr: ?*Scope = scope;
                     while (curr) |s| {
                         for (s.symbols.values()) |*sym| {
-                            if (sym.state == .active and !isInternalSymbol(sym.name)) {
+                            if ((sym.state == .active or sym.match_shell_cleanup) and !isInternalSymbol(sym.name)) {
                                 if (exprUsesIdentifierValue(trye.expr, sym.name)) continue;
                                 try try_cleanup.append(sym.name);
                             }
@@ -14458,7 +14525,7 @@ pub const TypeChecker = struct {
                 var curr: ?*Scope = scope;
                 while (curr) |s| {
                     for (s.symbols.values()) |*sym| {
-                        if (sym.state == .active and !isInternalSymbol(sym.name)) {
+                        if ((sym.state == .active or sym.match_shell_cleanup) and !isInternalSymbol(sym.name)) {
                             if (exprUsesIdentifierValue(trye.expr, sym.name)) continue;
                             try try_cleanup.append(sym.name);
                         }
