@@ -286,6 +286,9 @@ pub const TypeChecker = struct {
     // Innermost per-element callback. An at-most-once callback nested
     // inside it must preserve the surrounding repeat boundary.
     text_repeated_scope: ?*Scope = null,
+    text_capture: ?*TextCapture = null,
+    text_once: std.AutoHashMap(*const ast.Type, TextOnce),
+    text_probing_overload: bool = false,
     // Maps a branch end to the variables to release for Phi resolution
     phi_cleanups: std.AutoHashMap(*const ast.Node, std.array_list.Managed([]const u8)),
     // Maps a function declaration to the root-scope variables still
@@ -495,6 +498,7 @@ pub const TypeChecker = struct {
             .allocator = allocator,
             .field_borrows = std.array_list.Managed(FieldBorrow).init(allocator),
             .field_moves = std.array_list.Managed(FieldMove).init(allocator),
+            .text_once = std.AutoHashMap(*const ast.Type, TextOnce).init(allocator),
             .pending_field_moves = std.array_list.Managed(FieldMove).init(allocator),
             .structs = std.StringHashMap(*ast.StructDecl).init(allocator),
             .type_aliases = std.StringHashMap(*ast.TypeAliasDecl).init(allocator),
@@ -616,24 +620,80 @@ pub const TypeChecker = struct {
         }
     }
 
-    /// An adapter can invoke the same body once for each element. An
-    /// owner supplied by the enclosing scope is not a fresh parameter.
-    /// Check at the consuming edge, before staging a place or changing
-    /// the symbol state. Ordinary reads never need to come through here.
-    fn checkRepeatedCaptureMove(self: *TypeChecker, scope: *Scope, place: FieldPlace, sym: *Symbol, operation: []const u8) TypeError!void {
-        const boundary = self.text_repeated_scope orelse return;
-        var current: ?*Scope = scope;
-        while (current) |frame| : (current = frame.parent) {
-            if (frame.lookupLocal(place.root) != null) return;
-            if (frame != boundary) continue;
-            if (self.typeIsCopyValue(sym.ty) or isBorrowLikeType(sym.ty)) return;
-            self.setError("ClosureCaptureMove: per-element callback cannot consume captured owner {s} via {s}; borrow it or supply a fresh owned value per call", .{ self.fieldPlaceDesc(place), operation });
-            return TypeError.CompileError;
+    const TextCapture = struct {
+        scope: *Scope,
+        parent: ?*TextCapture = null,
+        owner: ?FieldPlace = null,
+    };
+
+    // Each literal has a fresh closure type object. Plain aliases retain
+    // that exact object; two literals with the same signature do not.
+    // Give its invocation right its own UID in the existing branch-aware
+    // move ledger. Neither the capture nor the closure's register is a
+    // second time consumed, and branch rollback needs no parallel state.
+    const TextOnce = struct {
+        origin: *Scope,
+        claim: FieldMove,
+    };
+
+    fn declaredOutside(declaration: *Scope, boundary: *Scope) bool {
+        var outer = boundary.parent;
+        while (outer) |frame| : (outer = frame.parent) {
+            if (frame == declaration) return true;
+        }
+        return false;
+    }
+
+    fn noteTextCapture(self: *TypeChecker, declaration: *Scope, place: FieldPlace, operation: []const u8) TypeError!void {
+        if (self.text_repeated_scope) |boundary| {
+            if (declaredOutside(declaration, boundary)) {
+                self.setError("ClosureCaptureMove: per-element callback cannot consume captured owner {s} via {s}; borrow it or supply a fresh owned value per call", .{ self.fieldPlaceDesc(place), operation });
+                return TypeError.CompileError;
+            }
+        }
+        var active = self.text_capture;
+        while (active) |capture| : (active = capture.parent) {
+            if (!declaredOutside(declaration, capture.scope)) break;
+            if (capture.owner == null) capture.owner = place;
         }
     }
 
+    fn checkTextCaptureMove(self: *TypeChecker, scope: *Scope, place: FieldPlace, sym: *Symbol, operation: []const u8) TypeError!void {
+        if (self.text_repeated_scope == null and self.text_capture == null) return;
+        if (self.typeIsCopyValue(sym.ty) or isBorrowLikeType(sym.ty)) return;
+        var current: ?*Scope = scope;
+        while (current) |frame| : (current = frame.parent) {
+            if (frame.lookupLocal(place.root) == sym) return self.noteTextCapture(frame, place, operation);
+        }
+    }
+
+    fn recordTextOnce(self: *TypeChecker, ty: *const ast.Type, origin: *Scope, owner: FieldPlace) TypeError!void {
+        const claim = FieldMove{ .root_uid = self.next_symbol_uid, .place = owner, .moved_by = "closure invocation" };
+        self.next_symbol_uid += 1;
+        try self.text_once.put(ty, .{ .origin = origin, .claim = claim });
+    }
+
+    fn checkTextClosureUse(self: *TypeChecker, ty: *const ast.Type, name: []const u8, repeating: bool) TypeError!void {
+        if (!self.check_text_outputs or self.text_probing_overload) return;
+        const once = self.text_once.get(ty) orelse return;
+        if (fieldMoveRecorded(self.field_moves.items, once.claim)) {
+            self.setError("UseAfterMove: closure {s} has already consumed captured owner {s}", .{ name, self.fieldPlaceDesc(once.claim.place) });
+            return TypeError.UseAfterMove;
+        }
+        const in_repeating_loop = if (self.current_loop_scope) |loop|
+            !self.current_loop_body_terminates and self.return_value_depth == 0 and declaredOutside(once.origin, loop)
+        else
+            false;
+        if (repeating or in_repeating_loop) {
+            self.setError("ClosureCaptureMove: {s} requires a reusable closure but this closure consumes {s}", .{ name, self.fieldPlaceDesc(once.claim.place) });
+            return TypeError.CompileError;
+        }
+        try self.noteTextCapture(once.origin, once.claim.place, name);
+        try self.field_moves.append(once.claim);
+    }
+
     fn consumeBinding(self: *TypeChecker, scope: *Scope, name: []const u8, sym: *Symbol, operation: []const u8) TypeError!void {
-        try self.checkRepeatedCaptureMove(scope, .{ .root = name, .segs = &.{} }, sym, operation);
+        try self.checkTextCaptureMove(scope, .{ .root = name, .segs = &.{} }, sym, operation);
         if (self.current_loop_scope) |loop_scope| {
             if (!self.current_loop_body_terminates and self.return_value_depth == 0 and !bindingIsLocalToLoop(scope, loop_scope, name)) {
                 self.setError("LoopConditionalConsume: binding `{s}` declared before the loop cannot be consumed by {s} inside the loop body", .{ name, operation });
@@ -2774,7 +2834,7 @@ pub const TypeChecker = struct {
 
     fn registerFieldMove(self: *TypeChecker, scope: *Scope, place: FieldPlace, moved_by: []const u8) TypeError!void {
         const sym = scope.lookup(place.root) orelse return;
-        try self.checkRepeatedCaptureMove(scope, place, sym, moved_by);
+        try self.checkTextCaptureMove(scope, place, sym, moved_by);
         const uid = self.moveRootUid(sym);
         self.pending_field_moves.append(.{ .place = place, .root_uid = uid, .moved_by = moved_by }) catch return TypeError.OutOfMemory;
     }
@@ -2803,7 +2863,7 @@ pub const TypeChecker = struct {
     /// phase, so their moves go straight into the committed set.
     fn commitFieldMove(self: *TypeChecker, scope: *Scope, place: FieldPlace, moved_by: []const u8) TypeError!void {
         const sym = scope.lookup(place.root) orelse return;
-        try self.checkRepeatedCaptureMove(scope, place, sym, moved_by);
+        try self.checkTextCaptureMove(scope, place, sym, moved_by);
         const uid = self.moveRootUid(sym);
         self.field_moves.append(.{ .place = place, .root_uid = uid, .moved_by = moved_by }) catch return TypeError.OutOfMemory;
     }
@@ -4957,6 +5017,7 @@ pub const TypeChecker = struct {
     }
 
     pub fn deinit(self: *TypeChecker) void {
+        self.text_once.deinit();
         self.structs.deinit();
         self.type_aliases.deinit();
         self.alias_struct_cache.deinit();
@@ -5809,6 +5870,9 @@ pub const TypeChecker = struct {
         defer arg_tys.deinit();
         {
             const marks = try self.snapshotOverloadProbeStates(scope);
+            const probing = self.text_probing_overload;
+            self.text_probing_overload = true;
+            defer self.text_probing_overload = probing;
             defer {
                 self.restoreOverloadProbeStates(marks);
                 marks.deinit();
@@ -11922,9 +11986,13 @@ pub const TypeChecker = struct {
                 defer self.arena_generation = previous_arena_generation;
                 self.closure_depth += 1;
                 defer self.closure_depth -= 1;
+                var capture = TextCapture{ .scope = closure_scope, .parent = self.text_capture };
+                if (self.check_text_outputs) self.text_capture = &capture;
+                defer self.text_capture = capture.parent;
                 const ret_ty = try self.checkExpr(lit.body, closure_scope);
                 const ty = try self.allocator.create(ast.Type);
                 ty.* = .{ .closure = .{ .params = try param_types.toOwnedSlice(), .ret = ret_ty } };
+                if (capture.owner) |owner| try self.recordTextOnce(ty, scope, owner);
                 return ty;
             },
             .call_expr => |call| {
@@ -12670,13 +12738,15 @@ pub const TypeChecker = struct {
                 if (scope.lookup(call.func_name)) |sym| {
                     if (sym.state == .consumed) return TypeError.UseAfterMove;
                     if (sym.ty.* == .closure) {
-                        const closure = sym.ty.closure;
+                        const closure_ty = sym.ty;
+                        const closure = closure_ty.closure;
                         if (closure.params.len != call.args.len) return TypeError.InvalidArgsCount;
                         for (closure.params, call.args) |param_ty, arg| {
                             const arg_ty = try self.checkExpr(arg, scope);
                             if (!self.fnValueCallArgMatches(param_ty, arg, arg_ty)) return TypeError.TypeMismatch;
                             if (!self.arrayCallArgStrictMatches(param_ty, arg_ty)) return TypeError.TypeMismatch;
                         }
+                        try self.checkTextClosureUse(closure_ty, call.func_name, false);
                         return closure.ret;
                     }
                     if (sym.ty.* == .fn_ptr) {
@@ -13675,6 +13745,7 @@ pub const TypeChecker = struct {
                     else
                         try self.checkExpr(call.args[1], scope);
                     if (closure_ty.* != .closure) return TypeError.TypeMismatch;
+                    try self.checkTextClosureUse(closure_ty, call.func_name, true);
                     if (closure_ty.closure.params.len != 1) return TypeError.InvalidArgsCount;
                     if (!self.typesEqual(closure_ty.closure.params[0], elem_ty)) return TypeError.TypeMismatch;
                     if (closure_ty.closure.ret.* != .primitive or closure_ty.closure.ret.primitive != .boolean) return TypeError.TypeMismatch;
@@ -13737,6 +13808,7 @@ pub const TypeChecker = struct {
                     else
                         try self.checkExpr(call.args[1], scope);
                     if (closure_ty.* != .closure) return TypeError.TypeMismatch;
+                    try self.checkTextClosureUse(closure_ty, call.func_name, true);
                     if (closure_ty.closure.params.len != 1) return TypeError.InvalidArgsCount;
                     if (!self.typesEqual(closure_ty.closure.params[0], elem_ty)) return TypeError.TypeMismatch;
                     if (arrayType(source_ty)) |arr| {
@@ -13760,6 +13832,7 @@ pub const TypeChecker = struct {
                     else
                         try self.checkExpr(call.args[1], scope);
                     if (closure_ty.* != .closure) return TypeError.TypeMismatch;
+                    try self.checkTextClosureUse(closure_ty, call.func_name, true);
                     if (closure_ty.closure.params.len != 1) return TypeError.InvalidArgsCount;
                     if (!self.typesEqual(closure_ty.closure.params[0], elem_ty)) return TypeError.TypeMismatch;
                     if (closure_ty.closure.ret.* != .primitive or closure_ty.closure.ret.primitive != .boolean) return TypeError.TypeMismatch;
@@ -13776,6 +13849,7 @@ pub const TypeChecker = struct {
                     else
                         try self.checkExpr(call.args[2], scope);
                     if (closure_ty.* != .closure) return TypeError.TypeMismatch;
+                    try self.checkTextClosureUse(closure_ty, call.func_name, true);
                     if (closure_ty.closure.params.len != 2) return TypeError.InvalidArgsCount;
                     const acc_ty = closure_ty.closure.params[0];
                     if (!self.typesEqual(acc_ty, init_ty)) return TypeError.TypeMismatch;
@@ -15490,4 +15564,75 @@ test "SLA text ownership: per-element captures are read-only at owning transfer 
     tc.text_repeated_scope = null;
     try tc.consumeBinding(outer, "label", owner, "argument");
     try t.expectEqual(ValueState.consumed, owner.state);
+}
+
+test "SLA text ownership: one invocation right follows the closure across aliases and branches" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tc = TypeChecker.init(alloc);
+    defer tc.deinit();
+    tc.check_text_outputs = true;
+    const origin = try Scope.init(alloc, null);
+    defer origin.deinit();
+    const body = try Scope.init(alloc, origin);
+    defer body.deinit();
+    const label = try tc.makeStringType();
+    try origin.define("label", label, false);
+    var capture = TypeChecker.TextCapture{ .scope = body };
+    tc.text_capture = &capture;
+    try tc.consumeBinding(body, "label", origin.lookupLocal("label").?, "argument");
+    tc.text_capture = null;
+    var ty = ast.Type{ .closure = .{ .params = &.{}, .ret = label } };
+    var distinct = ty;
+    try tc.recordTextOnce(&ty, origin, capture.owner.?);
+    try origin.define("issue", &ty, false);
+    try origin.define("alias", &ty, false);
+    const alias_ty = origin.lookupLocal("alias").?.ty;
+    try t.expectError(TypeError.CompileError, tc.checkTextClosureUse(alias_ty, "map", true));
+    const entry = tc.snapshotBranchPlaceLens();
+    tc.text_probing_overload = true;
+    try tc.checkTextClosureUse(alias_ty, "alias", false);
+    tc.text_probing_overload = false;
+    try t.expectEqual(entry.moves, tc.field_moves.items.len);
+    try tc.checkTextClosureUse(alias_ty, "alias", false);
+    try t.expectError(TypeError.UseAfterMove, tc.checkTextClosureUse(&ty, "issue", false));
+    try t.expect(std.mem.indexOf(u8, tc.last_error, "label") != null);
+    try t.expectEqual(entry.moves + 1, tc.field_moves.items.len);
+    // The alternate branch starts at the original state, not at the end
+    // of its sibling. A separate non-consuming callback stays reusable.
+    tc.truncateBranchPlaces(entry);
+    try tc.checkTextClosureUse(&ty, "issue", false);
+    try tc.checkTextClosureUse(&distinct, "copy", false);
+    try tc.checkTextClosureUse(&distinct, "copy", false);
+    try t.expectEqual(entry.moves + 1, tc.field_moves.items.len);
+}
+
+test "SLA text ownership: one legal dispatch claims its literal through an alias" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const source =
+        \\fn post_label(label: String, postage: u64) -> u64 {
+        \\    return len(label) + postage;
+        \\}
+        \\fn total() -> u64 {
+        \\    let cargo: String = "Train";
+        \\    let dispatch = |fee: u64| post_label(cargo, fee);
+        \\    let invoice = dispatch;
+        \\    return invoice(3);
+        \\}
+    ;
+    var parser = @import("parser.zig").Parser.init(arena.allocator(), source);
+    const program = try parser.parseProgram();
+    var tc = TypeChecker.init(arena.allocator());
+    defer tc.deinit();
+    tc.check_text_outputs = true;
+    try tc.checkProgram(program);
+    try t.expectEqual(1, tc.text_once.count());
+    var once = tc.text_once.valueIterator();
+    const right = once.next().?;
+    try t.expectEqualStrings("cargo", right.claim.place.root);
+    try t.expect(TypeChecker.fieldMoveRecorded(tc.field_moves.items, right.claim));
 }

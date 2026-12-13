@@ -1,0 +1,18 @@
+fn post_label(label: String, postage: u64) -> u64 {
+    return len(label) + postage;
+}
+
+@test "dispatch through a single owned closure alias"() {
+    let cargo: String = "Train";
+    let dispatch = |fee: u64| post_label(cargo, fee);
+    let invoice = dispatch;
+    if invoice(3) != 8 { panic(7231); };
+}
+
+@test "read-only closure can quote twice"() {
+    let address: String = "Lake";
+    let price = |fee: u64| len(address) + fee;
+    if price(2) != 6 { panic(7232); };
+    if price(4) != 8 { panic(7233); };
+    if !str_eq(address, "Lake") { panic(7234); };
+}
