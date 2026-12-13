@@ -1501,8 +1501,20 @@ pub const Codegen = struct {
         for (guard_names.items) |guard_name| try self.emitRelease(guard_name);
     }
 
+    /// Consult the resolved register, not a macro formal or a shadowed
+    /// source spelling. The two parameter spellings are both recorded
+    /// in borrow_param_bindings. Raw ptr is not evidence of a borrow.
+    fn borrowedPayload(self: *Codegen, reg: []const u8) bool {
+        if (self.borrow_param_bindings.contains(reg)) return true;
+        const ty = self.local_binding_types.get(reg) orelse return false;
+        return ty.* == .borrow;
+    }
+
     fn emitRelease(self: *Codegen, name: []const u8) CodegenError!void {
-        const resolved_name = self.resolveBindingName(name);
+        return self.emitResolvedRelease(name, self.resolveBindingName(name));
+    }
+
+    fn emitResolvedRelease(self: *Codegen, name: []const u8, resolved_name: []const u8) CodegenError!void {
         // SEG-100 (xcix)(A): a let-bound void call has no register to
         // retire, whichever cleanup path reaches it.
         if (self.void_call_bindings.contains(name) or self.void_call_bindings.contains(resolved_name)) return;
@@ -1611,7 +1623,8 @@ pub const Codegen = struct {
             self.outPrint("    !{s}\n", .{resolved_name}) catch return CodegenError.CodegenError;
             return;
         }
-        if (self.file_bindings.contains(resolved_name)) {
+        const borrowed = self.borrowedPayload(resolved_name);
+        if (!borrowed and self.file_bindings.contains(resolved_name)) {
             const close_status = try self.newTmp();
             self.outPrint("    EXPAND FS_CLOSE {s}, {s}\n", .{ close_status, resolved_name }) catch return CodegenError.CodegenError;
             try self.emitRelease(close_status);
@@ -1623,7 +1636,7 @@ pub const Codegen = struct {
         if (self.file_open_results.contains(resolved_name)) {
             _ = self.file_open_results.remove(resolved_name);
         }
-        if (self.metadata_bindings.contains(resolved_name)) {
+        if (!borrowed and self.metadata_bindings.contains(resolved_name)) {
             const close_status = try self.newTmp();
             self.outPrint("    EXPAND FS_METADATA_FREE {s}, {s}\n", .{ close_status, resolved_name }) catch return CodegenError.CodegenError;
             try self.emitRelease(close_status);
@@ -1680,7 +1693,7 @@ pub const Codegen = struct {
             // the cell, exactly once. The consumed guard is load-bearing:
             // a manually freed binding (s5/s6b: `sa_mem_free(s)`) must
             // not be freed again here. Borrows never own the cell.
-            if (!self.consumed_bindings.contains(resolved_name) and !self.borrow_param_bindings.contains(resolved_name)) {
+            if (!self.consumed_bindings.contains(resolved_name) and !borrowed) {
                 if (self.local_binding_types.get(resolved_name)) |binding_ty| {
                     if (self.isAggregateHomeType(binding_ty)) {
                         if (self.tc.planValueDrop(binding_ty)) |plan| {
@@ -1707,6 +1720,16 @@ pub const Codegen = struct {
         }
         if (self.global_const_bindings.contains(resolved_name)) return;
         if (self.consumed_bindings.contains(resolved_name)) return;
+        if (borrowed) {
+            // Borrow-source temporaries, dynamic guards and stack slots
+            // have their own lifetimes above. Only retire the remaining
+            // view register here, never its referent or container.
+            if (!self.mpsc_sender_dummy_bindings.contains(resolved_name)) {
+                self.outPrint("    !{s}\n", .{resolved_name}) catch return CodegenError.CodegenError;
+            }
+            self.consumed_bindings.put(resolved_name, {}) catch return CodegenError.OutOfMemory;
+            return;
+        }
         if (self.mpsc_receiver_alias_channels.get(resolved_name)) |chan_reg| {
             // CLOSING-F: the receiver binding is an alias register for
             // the channel object register; retiring the receiver must
@@ -2875,8 +2898,7 @@ pub const Codegen = struct {
         // SEG-100 (xcix)(A): a let-bound void call materializes no
         // register, so its scope-exit `!name` must not be emitted.
         if (self.void_call_bindings.contains(name)) return;
-        const resolved_name = self.resolveBindingName(name);
-        try self.emitRelease(resolved_name);
+        try self.emitRelease(name);
     }
 
     // jihoo ③ — whether skipping this consumed local's emitRelease is
@@ -2939,6 +2961,7 @@ pub const Codegen = struct {
                 continue;
             }
             const resolved = self.resolveBindingName(name);
+            if (self.borrowedPayload(resolved)) continue;
             const clone_covered = self.dropCloneCovers(self.current_drop_node, resolved);
             // Q3 checker_proof_only: the taint fact Pass B may use is
             // the checker's per-node snapshot at this exit. When there
@@ -3027,19 +3050,32 @@ pub const Codegen = struct {
         // that emitRelease early-returns on, so the debug report is
         // what proves the delete decisions actually fire.
         drop_sep.debugPrintRecords(records);
-        // A local survives iff its husk record or any of its field
-        // records is kept, in list order, each local once.
-        for (records) |rec| {
-            if (rec.status != .kept) continue;
-            var already = false;
-            for (kept.items) |k| {
-                if (std.mem.eql(u8, k, rec.local)) {
-                    already = true;
-                    break;
+        // Merge non-owning register retirements in lexical order. Each
+        // owned group has exactly one head followed by zero or more
+        // fields. Borrowed views have no owned drop records at all.
+        var next: usize = 0;
+        for (names) |name| {
+            if (self.iter_chain_bindings.contains(name)) continue;
+            const resolved = self.resolveBindingName(name);
+            var retain = self.borrowedPayload(resolved);
+            if (!retain) {
+                std.debug.assert(next < records.len and !records[next].is_field);
+                std.debug.assert(std.mem.eql(u8, records[next].local, resolved));
+                retain = records[next].status == .kept;
+                next += 1;
+                while (next < records.len and records[next].is_field) : (next += 1) {
+                    if (records[next].status == .kept) retain = true;
                 }
             }
-            if (!already) try kept.append(rec.local);
+            if (!retain) continue;
+            // Deduplicate by storage identity, but hand source names
+            // back to the normal caller for exactly one resolution.
+            // A resolved caller register may itself spell another formal.
+            for (kept.items) |prior| {
+                if (std.mem.eql(u8, self.resolveBindingName(prior), resolved)) break;
+            } else try kept.append(name);
         }
+        std.debug.assert(next == records.len);
         return kept.toOwnedSlice();
     }
 
@@ -3092,7 +3128,7 @@ pub const Codegen = struct {
                 return;
             }
         }
-        try self.emitRelease(resolved_name);
+        try self.emitResolvedRelease(name, resolved_name);
     }
 
     fn activeLoopBodyLocalContainsName(self: *Codegen, name: []const u8) bool {
@@ -3820,7 +3856,7 @@ pub const Codegen = struct {
     /// restored for the enclosing block's own bookkeeping.
     fn emitReleaseForCleanup(self: *Codegen, name: []const u8, target_reg: []const u8, target_is_bottom: bool) CodegenError!void {
         if (!target_is_bottom) {
-            try self.emitRelease(target_reg);
+            try self.emitResolvedRelease(target_reg, target_reg);
             return;
         }
         var saved = std.array_list.Managed([]const u8).init(self.allocator);
@@ -28269,4 +28305,71 @@ test "SLA text ownership: initialize nested fresh outputs and drop a real predec
     const pos = std.mem.indexOf(u8, body, drop).?;
     try std.testing.expect(std.mem.indexOf(u8, body[0..pos], "store ") != null);
     try std.testing.expect(std.mem.indexOf(u8, body[pos..], "store ") != null);
+}
+
+test "SLA text ownership: retain only borrow retirement between two ordinary owner drops" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tc = type_checker.TypeChecker.init(alloc);
+    defer tc.deinit();
+    var cg = Codegen.init(alloc, &tc);
+    defer cg.deinit();
+
+    var text = ast.Type{ .user_defined = .{ .name = "String", .generics = &.{} } };
+    const view = ast.Type{ .borrow = &text };
+    const raw = ast.Type{ .primitive = .raw_ptr };
+    try cg.rememberLocalBindingType("customer", &text);
+    try cg.borrow_param_bindings.put("customer", {});
+    try cg.rememberLocalBindingType("view", &view);
+    try cg.rememberLocalBindingType("address", &raw);
+    try cg.pushBindingAliasTo("shown", "customer");
+    defer cg.popBindingAlias("shown");
+    // A second formal can have the caller's register spelling. It is
+    // unrelated to the binding already selected above.
+    try cg.pushBindingAliasTo("customer", "first");
+    defer cg.popBindingAlias("customer");
+    for ([_][]const u8{ "first", "last" }) |name| {
+        try cg.rememberLocalBindingType(name, &text);
+        try cg.string_buf_bindings.put(name, {});
+    }
+    try std.testing.expect(cg.borrowedPayload("customer"));
+    try std.testing.expect(cg.borrowedPayload("view"));
+    try std.testing.expect(!cg.borrowedPayload("address"));
+    try std.testing.expect(!cg.borrowedPayload("first"));
+
+    cg.drop_sep_enabled = true;
+    const kept = try cg.dropSepFilterCleanups(&.{ "first", "shown", "view", "last" }, .a3_block_exit, "labels");
+    try std.testing.expectEqual(4, kept.len);
+    for (kept, [_][]const u8{ "first", "shown", "view", "last" }) |name, expected| {
+        try std.testing.expectEqualStrings(expected, name);
+        try cg.emitLexicalCleanupRelease(name);
+    }
+    try std.testing.expectEqualStrings("    EXPAND STRING_BUF_FREE first\n    !customer\n    !view\n    EXPAND STRING_BUF_FREE last\n", cg.out.items);
+}
+
+test "SLA text ownership: branch borrow keeps caller storage while a value parameter is dropped" {
+    const source =
+        \\fn label_width(text: &String, caption: String, include: bool) -> u64 {
+        \\    let width: u64 = len(text);
+        \\    if include {
+        \\        width = width + len(caption);
+        \\    };
+        \\    return width;
+        \\}
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var p = @import("parser.zig").Parser.init(alloc, source);
+    const prog = try p.parseProgram();
+    var tc = type_checker.TypeChecker.init(alloc);
+    defer tc.deinit();
+    tc.check_text_outputs = true;
+    try tc.checkProgram(prog);
+    var cg = Codegen.init(alloc, &tc);
+    defer cg.deinit();
+    const sa = try cg.generate(prog);
+    try std.testing.expectEqual(0, std.mem.count(u8, sa, "FREE text"));
+    try std.testing.expectEqual(1, std.mem.count(u8, sa, "EXPAND STRING_BUF_FREE caption"));
 }
