@@ -1,0 +1,74 @@
+@import "sa_std/vec.sa"
+
+@test "a page limit before an offset differs from an offset before a page limit"() {
+    let rates: Vec<u64> = Vec::new();
+    rates.push(15);
+    rates.push(25);
+    rates.push(40);
+    rates.push(60);
+    rates.push(95);
+    if rates.iter().take(3).skip(1).sum() != 65 { panic(7261); };
+    if rates.iter().skip(1).take(3).sum() != 125 { panic(7262); };
+    if rates.iter().take(3).skip(1).count() != 2 { panic(7263); };
+}
+
+@test "held reversed page retains its own bounds"() {
+    let rates: Vec<u64> = Vec::new();
+    rates.push(15);
+    rates.push(25);
+    rates.push(40);
+    rates.push(60);
+    rates.push(95);
+    let page = rates.iter().take(4);
+    let recent = page.rev().skip(1).take(2);
+    if recent.sum() != 65 { panic(7264); };
+    let first = recent.find(|n| n > 20);
+    if first.is_none() { panic(7265); };
+    if first.unwrap() != 40 { panic(7266); };
+    if page.sum() != 140 { panic(7267); };
+}
+
+@test "successive windows trim the remaining rows only"() {
+    let rates: [u64; 5] = [15, 25, 40, 60, 95];
+    let size: u64 = 2;
+    if rates.iter().skip(1).skip(1).take(9).take(size).sum() != 100 { panic(7268); };
+    if rates.iter().take(1).rev().skip(3).count() != 0 { panic(7269); };
+    if rates.iter().skip(6).rev().take(2).sum() != 0 { panic(7270); };
+    if size != 2 { panic(7271); };
+}
+
+@test "collect preserves the order of a trimmed reversed window"() {
+    let rates: Vec<u64> = Vec::new();
+    rates.push(15);
+    rates.push(25);
+    rates.push(40);
+    rates.push(60);
+    rates.push(95);
+    let receipt: Vec<u64> = rates.iter().skip(1).take(3).rev().take(2).collect<Vec<u64>>();
+    if receipt.iter().count() != 2 { panic(7272); };
+    if receipt[0] != 60 { panic(7273); };
+    if receipt[1] != 40 { panic(7274); };
+    let largest = receipt.iter().max();
+    if largest.is_none() { panic(7275); };
+    if largest.unwrap() != 60 { panic(7276); };
+}
+
+@test "signed tariff tiers survive a windowed collection"() {
+    let tiers: Vec<i32> = Vec::new();
+    tiers.push(19);
+    tiers.push(31);
+    tiers.push(47);
+    tiers.push(58);
+    tiers.push(64);
+    let notice: Vec<i32> = tiers.iter().take(4).skip(1).rev().collect<Vec<i32>>();
+    if notice.iter().count() != 3 { panic(7277); };
+    if notice[0] != 58 { panic(7278); };
+    if notice[1] != 47 { panic(7279); };
+    if notice[2] != 31 { panic(7280); };
+    let largest = notice.iter().max();
+    if largest.is_none() { panic(7281); };
+    if largest.unwrap() != 58 { panic(7282); };
+    let quote = notice.iter().find(|n| n < 50);
+    if quote.is_none() { panic(7283); };
+    if quote.unwrap() != 47 { panic(7284); };
+}

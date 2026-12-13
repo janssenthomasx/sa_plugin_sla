@@ -153,19 +153,21 @@ const RwLockGuardHandle = struct {
     is_write: bool,
 };
 
-/// P1: an iterator chain reduced to a window over its source
-/// collection: logical position p reads source index
-/// (rev ? start - p : start + p) for p in [0, count), where
-/// start/count are computed from the source length and the
-/// skip/take stages at emission time.
+/// Adapter order matters: take(n).skip(m) and skip(m).take(n)
+/// do not describe the same source interval. Indices into the function's
+/// stage list let a held view share its immutable prefix with later views.
+const IterStage = struct {
+    op: enum { rev, skip, take },
+    arg: ?*ast.Node = null,
+    prior: ?usize = null,
+};
+
 const IterChainPlan = struct {
     source: *ast.Node,
-    rev: bool = false,
-    skip: ?*ast.Node = null,
-    take: ?*ast.Node = null,
+    tail: ?usize = null,
 
     fn hasStages(self: IterChainPlan) bool {
-        return self.rev or self.skip != null or self.take != null;
+        return self.tail != null;
     }
 };
 
@@ -294,6 +296,7 @@ pub const Codegen = struct {
     /// materializes no register and registers no owned binding; adapter
     /// terminal calls on the name resolve through this plan instead.
     iter_chain_bindings: std.StringHashMap(IterChainPlan),
+    iter_chain_stages: std.array_list.Managed(IterStage),
     // Insertion-ordered on purpose: emitThreadSpawnHelpers emits the
     // helpers in map iteration order, so a plain hash map would emit
     // them in AST-pointer hash order and make the SA text depend on
@@ -484,6 +487,7 @@ pub const Codegen = struct {
             .global_scalar_consts = std.StringHashMap(*const ast.Node).init(allocator),
             .hashmap_key_slots = std.StringHashMap([]const u8).init(allocator),
             .iter_chain_bindings = std.StringHashMap(IterChainPlan).init(allocator),
+            .iter_chain_stages = std.array_list.Managed(IterStage).init(allocator),
             .thread_spawn_helpers = .empty,
             .clone_helper_types = std.StringHashMap(*const ast.Type).init(allocator),
             .clone_helper_done = std.StringHashMap(void).init(allocator),
@@ -576,6 +580,7 @@ pub const Codegen = struct {
         }
         self.hashmap_key_slots.deinit();
         self.iter_chain_bindings.deinit();
+        self.iter_chain_stages.deinit();
         for (self.thread_spawn_helpers.values()) |*helper| {
             self.allocator.free(helper.worker_name);
             self.allocator.free(helper.spawn_name);
@@ -4126,6 +4131,7 @@ pub const Codegen = struct {
         // P1: held iterator-chain plans are per-function state too and
         // are cleared on the same per-function reset points.
         self.iter_chain_bindings.clearRetainingCapacity();
+        self.iter_chain_stages.clearRetainingCapacity();
     }
 
     fn rootIdentifier(expr: *const ast.Node) ?[]const u8 {
@@ -18530,7 +18536,7 @@ pub const Codegen = struct {
                 // recorded window plan. (Fixes the held-rev form that
                 // used to die UseAfterMove on both backends.)
                 if (let.value.* == .call_expr) {
-                    if (self.iterChainPlan(let.value)) |plan| {
+                    if (try self.iterChainPlan(let.value)) |plan| {
                         self.iter_chain_bindings.put(let.name, plan) catch return CodegenError.OutOfMemory;
                         try self.emitStmtExitCleanups(stmt);
                         return;
@@ -22663,50 +22669,118 @@ pub const Codegen = struct {
     /// `src.iter().rev().skip(n).take(m)` or a held chain binding) to
     /// its window plan. Returns null for any other shape so callers
     /// fall through to their historical paths.
-    fn iterChainPlan(self: *Codegen, recv: *ast.Node) ?IterChainPlan {
-        var plan = IterChainPlan{ .source = recv };
+    fn iterChainPlan(self: *Codegen, recv: *ast.Node) CodegenError!?IterChainPlan {
+        const mark = self.iter_chain_stages.items.len;
+        var keep = false;
+        defer if (!keep) self.iter_chain_stages.shrinkRetainingCapacity(mark);
         var cur = recv;
+        var plan: IterChainPlan = undefined;
         while (true) {
-            if (cur.* == .call_expr) {
-                const call = &cur.call_expr;
-                if (lowering_rules.isIterOrIntoIterCall(call.*) and call.args.len == 1) {
-                    plan.source = call.args[0];
-                    return plan;
-                }
-                if (std.mem.eql(u8, call.func_name, "rev") and call.args.len == 1) {
-                    plan.rev = !plan.rev;
-                    cur = call.args[0];
-                    continue;
-                }
-                if (std.mem.eql(u8, call.func_name, "skip") and call.args.len == 2) {
-                    if (plan.skip != null) return null;
-                    plan.skip = call.args[1];
-                    cur = call.args[0];
-                    continue;
-                }
-                if (std.mem.eql(u8, call.func_name, "take") and call.args.len == 2) {
-                    if (plan.take != null) return null;
-                    plan.take = call.args[1];
-                    cur = call.args[0];
-                    continue;
-                }
-                return null;
-            }
             if (cur.* == .identifier) {
-                const held = self.iter_chain_bindings.get(cur.identifier) orelse return null;
-                // Held stages are the inner stages; an outer skip/take
-                // over a held skip/take does not compose into a single
-                // window constant, so refuse loudly-by-fallthrough.
-                if (plan.skip != null and held.skip != null) return null;
-                if (plan.take != null and held.take != null) return null;
-                plan.source = held.source;
-                plan.rev = plan.rev != held.rev;
-                if (plan.skip == null) plan.skip = held.skip;
-                if (plan.take == null) plan.take = held.take;
-                return plan;
+                plan = self.iter_chain_bindings.get(cur.identifier) orelse return null;
+                break;
             }
-            return null;
+            if (cur.* != .call_expr) return null;
+            const call = &cur.call_expr;
+            if (lowering_rules.isIterOrIntoIterCall(call.*) and call.args.len == 1) {
+                plan = .{ .source = call.args[0] };
+                break;
+            }
+            const stage: IterStage = if (std.mem.eql(u8, call.func_name, "rev") and call.args.len == 1)
+                .{ .op = .rev }
+            else if (std.mem.eql(u8, call.func_name, "skip") and call.args.len == 2)
+                .{ .op = .skip, .arg = call.args[1] }
+            else if (std.mem.eql(u8, call.func_name, "take") and call.args.len == 2)
+                .{ .op = .take, .arg = call.args[1] }
+            else
+                return null;
+            try self.iter_chain_stages.append(stage);
+            cur = call.args[0];
         }
+        // Calls were peeled outermost first. Link from the innermost
+        // stage to the source or held prefix, without mutating that prefix.
+        var i = self.iter_chain_stages.items.len;
+        while (i > mark) {
+            i -= 1;
+            self.iter_chain_stages.items[i].prior = plan.tail;
+            plan.tail = i;
+        }
+        keep = true;
+        return plan;
+    }
+
+    /// Maintain the physical half-open interval [low, low + count).
+    /// Reversal changes orientation only. A forward skip or reversed take
+    /// trims the low end; the other operations trim the high end.
+    fn emitOrderedIterWindow(
+        self: *Codegen,
+        plan: IterChainPlan,
+        start_slot: []const u8,
+        count_slot: []const u8,
+        hoisted_allocs: *const std.array_list.Managed([]const u8),
+    ) CodegenError!bool {
+        var stages = std.array_list.Managed(IterStage).init(self.allocator);
+        defer stages.deinit();
+        var tail = plan.tail;
+        while (tail) |i| {
+            const stage = self.iter_chain_stages.items[i];
+            try stages.append(stage);
+            tail = stage.prior;
+        }
+        var reversed = false;
+        while (stages.pop()) |stage| {
+            if (stage.op == .rev) {
+                reversed = !reversed;
+                continue;
+            }
+            const arg = stage.arg.?;
+            const amount = try self.genExpr(arg, hoisted_allocs);
+            const count = try self.newTmp();
+            self.outPrint("    {s} = load {s}+0 as u64\n", .{ count, count_slot }) catch return CodegenError.CodegenError;
+            // Clamp each stage separately: limited = min(count, amount).
+            const less = try self.newTmp();
+            self.outPrint("    {s} = ult {s}, {s}\n", .{ less, count, amount }) catch return CodegenError.CodegenError;
+            const mask = try self.newTmp();
+            self.outPrint("    {s} = sub 0, {s}\n", .{ mask, less }) catch return CodegenError.CodegenError;
+            const diff = try self.newTmp();
+            self.outPrint("    {s} = xor {s}, {s}\n", .{ diff, count, amount }) catch return CodegenError.CodegenError;
+            const masked = try self.newTmp();
+            self.outPrint("    {s} = and {s}, {s}\n", .{ masked, diff, mask }) catch return CodegenError.CodegenError;
+            const limited = try self.newTmp();
+            self.outPrint("    {s} = xor {s}, {s}\n", .{ limited, amount, masked }) catch return CodegenError.CodegenError;
+            try self.emitRelease(less);
+            try self.emitRelease(mask);
+            try self.emitRelease(diff);
+            try self.emitRelease(masked);
+            if (callArgNeedsRelease(arg)) try self.emitRelease(amount);
+            const skip = stage.op == .skip;
+            const remain = try self.newTmp();
+            self.outPrint("    {s} = sub {s}, {s}\n", .{ remain, count, limited }) catch return CodegenError.CodegenError;
+            self.outPrint("    store {s}+0, {s} as u64\n", .{ count_slot, if (skip) remain else limited }) catch return CodegenError.CodegenError;
+            if (skip != reversed) try self.advanceIterStart(start_slot, if (skip) limited else remain);
+            try self.emitRelease(count);
+            try self.emitRelease(limited);
+            try self.emitRelease(remain);
+        }
+        // A reversed traversal starts one past the last element. Subtract
+        // one only inside the nonempty loop; an empty window never wraps.
+        if (reversed) {
+            const count = try self.newTmp();
+            self.outPrint("    {s} = load {s}+0 as u64\n", .{ count, count_slot }) catch return CodegenError.CodegenError;
+            try self.advanceIterStart(start_slot, count);
+            try self.emitRelease(count);
+        }
+        return reversed;
+    }
+
+    fn advanceIterStart(self: *Codegen, slot: []const u8, amount: []const u8) CodegenError!void {
+        const low = try self.newTmp();
+        self.outPrint("    {s} = load {s}+0 as u64\n", .{ low, slot }) catch return CodegenError.CodegenError;
+        const next = try self.newTmp();
+        self.outPrint("    {s} = add {s}, {s}\n", .{ next, low, amount }) catch return CodegenError.CodegenError;
+        self.outPrint("    store {s}+0, {s} as u64\n", .{ slot, next }) catch return CodegenError.CodegenError;
+        try self.emitRelease(low);
+        try self.emitRelease(next);
     }
 
     const IterWindowKind = enum { sum, count, find, max, collect };
@@ -22759,58 +22833,13 @@ pub const Codegen = struct {
         }
         const elem_str = typeString(elem_ty);
 
-        // skip value into a slot (0 when no skip stage).
-        const skip_slot = try self.newTmp();
-        self.outPrint("    {s} = stack_alloc 8\n", .{skip_slot}) catch return CodegenError.CodegenError;
-        if (plan.skip) |skip_expr| {
-            const skip_reg = try self.genExpr(skip_expr, hoisted_allocs);
-            self.outPrint("    store {s}+0, {s} as u64\n", .{ skip_slot, skip_reg }) catch return CodegenError.CodegenError;
-            if (callArgNeedsRelease(skip_expr)) try self.emitRelease(skip_reg);
-        } else {
-            self.outPrint("    store {s}+0, 0 as u64\n", .{skip_slot}) catch return CodegenError.CodegenError;
-        }
-
-        // count = min(len - skip saturating, take?) into a slot.
+        const start_slot = try self.newTmp();
+        self.outPrint("    {s} = stack_alloc 8\n", .{start_slot}) catch return CodegenError.CodegenError;
+        self.outPrint("    store {s}+0, 0 as u64\n", .{start_slot}) catch return CodegenError.CodegenError;
         const count_slot = try self.newTmp();
         self.outPrint("    {s} = stack_alloc 8\n", .{count_slot}) catch return CodegenError.CodegenError;
-        {
-            const skip_val = try self.newTmp();
-            self.outPrint("    {s} = load {s}+0 as u64\n", .{ skip_val, skip_slot }) catch return CodegenError.CodegenError;
-            const avail_raw = try self.newTmp();
-            self.outPrint("    {s} = sub {s}, {s}\n", .{ avail_raw, len_reg, skip_val }) catch return CodegenError.CodegenError;
-            const enough = try self.newTmp();
-            self.outPrint("    {s} = uge {s}, {s}\n", .{ enough, len_reg, skip_val }) catch return CodegenError.CodegenError;
-            const mask = try self.newTmp();
-            self.outPrint("    {s} = sub 0, {s}\n", .{ mask, enough }) catch return CodegenError.CodegenError;
-            var count_reg = try self.newTmp();
-            self.outPrint("    {s} = and {s}, {s}\n", .{ count_reg, avail_raw, mask }) catch return CodegenError.CodegenError;
-            try self.emitRelease(avail_raw);
-            try self.emitRelease(enough);
-            try self.emitRelease(mask);
-            try self.emitRelease(skip_val);
-            if (plan.take) |take_expr| {
-                const take_reg = try self.genExpr(take_expr, hoisted_allocs);
-                const less = try self.newTmp();
-                self.outPrint("    {s} = ult {s}, {s}\n", .{ less, count_reg, take_reg }) catch return CodegenError.CodegenError;
-                const mask2 = try self.newTmp();
-                self.outPrint("    {s} = sub 0, {s}\n", .{ mask2, less }) catch return CodegenError.CodegenError;
-                const diff = try self.newTmp();
-                self.outPrint("    {s} = xor {s}, {s}\n", .{ diff, count_reg, take_reg }) catch return CodegenError.CodegenError;
-                const masked = try self.newTmp();
-                self.outPrint("    {s} = and {s}, {s}\n", .{ masked, diff, mask2 }) catch return CodegenError.CodegenError;
-                const new_count = try self.newTmp();
-                self.outPrint("    {s} = xor {s}, {s}\n", .{ new_count, take_reg, masked }) catch return CodegenError.CodegenError;
-                try self.emitRelease(less);
-                try self.emitRelease(mask2);
-                try self.emitRelease(diff);
-                try self.emitRelease(masked);
-                try self.emitRelease(count_reg);
-                if (callArgNeedsRelease(take_expr)) try self.emitRelease(take_reg);
-                count_reg = new_count;
-            }
-            self.outPrint("    store {s}+0, {s} as u64\n", .{ count_slot, count_reg }) catch return CodegenError.CodegenError;
-            try self.emitRelease(count_reg);
-        }
+        self.outPrint("    store {s}+0, {s} as u64\n", .{ count_slot, len_reg }) catch return CodegenError.CodegenError;
+        const reversed = try self.emitOrderedIterWindow(plan, start_slot, count_slot, hoisted_allocs);
 
         if (kind == .count) {
             const result_reg = try self.newTmp();
@@ -22826,27 +22855,6 @@ pub const Codegen = struct {
                 if (!std.mem.eql(u8, extra, data_reg)) try self.emitRelease(extra);
             }
             return result_reg;
-        }
-
-        // start = rev ? (len - 1 - skip) : skip, into a slot. When the
-        // window is empty the rev start wraps; it is never read.
-        const start_slot = try self.newTmp();
-        self.outPrint("    {s} = stack_alloc 8\n", .{start_slot}) catch return CodegenError.CodegenError;
-        {
-            const skip_val = try self.newTmp();
-            self.outPrint("    {s} = load {s}+0 as u64\n", .{ skip_val, skip_slot }) catch return CodegenError.CodegenError;
-            if (plan.rev) {
-                const lenm1 = try self.newTmp();
-                self.outPrint("    {s} = sub {s}, 1\n", .{ lenm1, len_reg }) catch return CodegenError.CodegenError;
-                const start_reg = try self.newTmp();
-                self.outPrint("    {s} = sub {s}, {s}\n", .{ start_reg, lenm1, skip_val }) catch return CodegenError.CodegenError;
-                self.outPrint("    store {s}+0, {s} as u64\n", .{ start_slot, start_reg }) catch return CodegenError.CodegenError;
-                try self.emitRelease(lenm1);
-                try self.emitRelease(start_reg);
-            } else {
-                self.outPrint("    store {s}+0, {s} as u64\n", .{ start_slot, skip_val }) catch return CodegenError.CodegenError;
-            }
-            try self.emitRelease(skip_val);
         }
 
         // Terminal state slots.
@@ -22884,8 +22892,11 @@ pub const Codegen = struct {
         const start_val = try self.newTmp();
         self.outPrint("    {s} = load {s}+0 as u64\n", .{ start_val, start_slot }) catch return CodegenError.CodegenError;
         const src_idx = try self.newTmp();
-        if (plan.rev) {
-            self.outPrint("    {s} = sub {s}, {s}\n", .{ src_idx, start_val, idx_reg }) catch return CodegenError.CodegenError;
+        if (reversed) {
+            const last = try self.newTmp();
+            self.outPrint("    {s} = sub {s}, 1\n", .{ last, start_val }) catch return CodegenError.CodegenError;
+            self.outPrint("    {s} = sub {s}, {s}\n", .{ src_idx, last, idx_reg }) catch return CodegenError.CodegenError;
+            try self.emitRelease(last);
         } else {
             self.outPrint("    {s} = add {s}, {s}\n", .{ src_idx, start_val, idx_reg }) catch return CodegenError.CodegenError;
         }
@@ -25338,7 +25349,7 @@ pub const Codegen = struct {
                 // direct iter() sums keep the historical fused paths
                 // below; count/max have no historical path.
                 if (call.args.len == 1 and (std.mem.eql(u8, call.func_name, "sum") or std.mem.eql(u8, call.func_name, "count") or std.mem.eql(u8, call.func_name, "max"))) {
-                    if (self.iterChainPlan(call.args[0])) |plan| {
+                    if (try self.iterChainPlan(call.args[0])) |plan| {
                         // Plain Vec-rooted sums are claimed too: the
                         // historical fused Vec sum path errors on
                         // this shape at the current head (stock
@@ -25356,7 +25367,7 @@ pub const Codegen = struct {
                     }
                 }
                 if (std.mem.eql(u8, call.func_name, "find") and call.args.len == 2 and call.args[1].* == .closure_literal) {
-                    if (self.iterChainPlan(call.args[0])) |plan| {
+                    if (try self.iterChainPlan(call.args[0])) |plan| {
                         return try self.genIterWindowTerminal(plan, .find, &call.args[1].closure_literal, hoisted_allocs);
                     }
                 }
@@ -25438,7 +25449,7 @@ pub const Codegen = struct {
                     // P1: collect<Vec<T>> over any iterator chain
                     // (staged or held included) builds a fresh Vec.
                     if (call.generics[0].* == .user_defined and std.mem.eql(u8, call.generics[0].user_defined.name, "Vec")) {
-                        if (self.iterChainPlan(call.args[0])) |plan| {
+                        if (try self.iterChainPlan(call.args[0])) |plan| {
                             return try self.genIterWindowTerminal(plan, .collect, null, hoisted_allocs);
                         }
                     }
@@ -28388,4 +28399,47 @@ test "SLA text ownership: branch borrow keeps caller storage while a value param
     const sa = try cg.generate(prog);
     try std.testing.expectEqual(0, std.mem.count(u8, sa, "FREE text"));
     try std.testing.expectEqual(1, std.mem.count(u8, sa, "EXPAND STRING_BUF_FREE caption"));
+}
+
+test "SLA text iterator: views share their source without overwriting held prefixes" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tc = type_checker.TypeChecker.init(alloc);
+    defer tc.deinit();
+    tc.check_text_outputs = true;
+    var cg = Codegen.init(alloc, &tc);
+    defer cg.deinit();
+
+    var base = ast.Node{ .identifier = "rates" };
+    var it = ast.Node{ .call_expr = .{ .func_name = "iter", .generics = &.{}, .args = &.{&base} } };
+    var four = ast.Node{ .literal = .{ .int_val = 4 } };
+    var take = ast.Node{ .call_expr = .{ .func_name = "take", .generics = &.{}, .args = &.{ &it, &four } } };
+    const prefix = (try cg.iterChainPlan(&take)).?;
+    try cg.iter_chain_bindings.put("local", prefix);
+    var local = ast.Node{ .identifier = "local" };
+    var rev = ast.Node{ .call_expr = .{ .func_name = "rev", .generics = &.{}, .args = &.{&local} } };
+    var one = ast.Node{ .literal = .{ .int_val = 1 } };
+    var skip = ast.Node{ .call_expr = .{ .func_name = "skip", .generics = &.{}, .args = &.{ &rev, &one } } };
+    var cap = ast.Node{ .call_expr = .{ .func_name = "take", .generics = &.{}, .args = &.{ &skip, &one } } };
+    const window = (try cg.iterChainPlan(&cap)).?;
+    try t.expect(window.source == &base);
+    try t.expectEqual(4, cg.iter_chain_stages.items.len);
+    const stages = cg.iter_chain_stages.items;
+    const cut = stages[window.tail.?];
+    const trim = stages[cut.prior.?];
+    const flip = stages[trim.prior.?];
+    const start = stages[flip.prior.?];
+    try t.expect(cut.op == .take and cut.arg == &one);
+    try t.expect(trim.op == .skip and trim.arg == &one);
+    try t.expect(flip.op == .rev and flip.prior == prefix.tail);
+    try t.expect(start.op == .take and start.arg == &four and start.prior == null);
+
+    // An unrelated method with the same spelling is not an iter chain.
+    var plain = ast.Node{ .call_expr = .{ .func_name = "rev", .generics = &.{}, .args = &.{&base} } };
+    try t.expect(try cg.iterChainPlan(&plain) == null);
+    try t.expectEqual(4, cg.iter_chain_stages.items.len);
+    const original = (try cg.iterChainPlan(&local)).?;
+    try t.expect(original.tail == prefix.tail and original.source == prefix.source);
 }
