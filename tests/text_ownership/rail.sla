@@ -1,0 +1,15 @@
+@import "sa_std/vec.sa"
+
+@test "read a shared label across ordinary freight calculations"() {
+    let label: String = "Rail";
+    let amounts: Vec<u64> = Vec::new();
+    amounts.push(2);
+    amounts.push(7);
+    amounts.push(11);
+    let total = amounts.iter().fold(0 as u64, |acc, n| acc + n + len(label));
+    if total != 32 { panic(7221); };
+    let first = amounts.iter().find(|n| n > len(label));
+    if first.is_none() { panic(7222); };
+    if first.unwrap() != 7 { panic(7223); };
+    if !str_eq(label, "Rail") { panic(7224); };
+}

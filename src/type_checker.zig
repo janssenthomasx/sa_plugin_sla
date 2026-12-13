@@ -283,6 +283,9 @@ pub const TypeChecker = struct {
     macro_call_try_cleanups: std.AutoHashMap(*const ast.CallExpr, std.array_list.Managed([]const u8)),
     // Opt in at the text check/build entrances only.
     check_text_outputs: bool = false,
+    // Innermost per-element callback. An at-most-once callback nested
+    // inside it must preserve the surrounding repeat boundary.
+    text_repeated_scope: ?*Scope = null,
     // Maps a branch end to the variables to release for Phi resolution
     phi_cleanups: std.AutoHashMap(*const ast.Node, std.array_list.Managed([]const u8)),
     // Maps a function declaration to the root-scope variables still
@@ -613,7 +616,24 @@ pub const TypeChecker = struct {
         }
     }
 
+    /// An adapter can invoke the same body once for each element. An
+    /// owner supplied by the enclosing scope is not a fresh parameter.
+    /// Check at the consuming edge, before staging a place or changing
+    /// the symbol state. Ordinary reads never need to come through here.
+    fn checkRepeatedCaptureMove(self: *TypeChecker, scope: *Scope, place: FieldPlace, sym: *Symbol, operation: []const u8) TypeError!void {
+        const boundary = self.text_repeated_scope orelse return;
+        var current: ?*Scope = scope;
+        while (current) |frame| : (current = frame.parent) {
+            if (frame.lookupLocal(place.root) != null) return;
+            if (frame != boundary) continue;
+            if (self.typeIsCopyValue(sym.ty) or isBorrowLikeType(sym.ty)) return;
+            self.setError("ClosureCaptureMove: per-element callback cannot consume captured owner {s} via {s}; borrow it or supply a fresh owned value per call", .{ self.fieldPlaceDesc(place), operation });
+            return TypeError.CompileError;
+        }
+    }
+
     fn consumeBinding(self: *TypeChecker, scope: *Scope, name: []const u8, sym: *Symbol, operation: []const u8) TypeError!void {
+        try self.checkRepeatedCaptureMove(scope, .{ .root = name, .segs = &.{} }, sym, operation);
         if (self.current_loop_scope) |loop_scope| {
             if (!self.current_loop_body_terminates and self.return_value_depth == 0 and !bindingIsLocalToLoop(scope, loop_scope, name)) {
                 self.setError("LoopConditionalConsume: binding `{s}` declared before the loop cannot be consumed by {s} inside the loop body", .{ name, operation });
@@ -2754,6 +2774,7 @@ pub const TypeChecker = struct {
 
     fn registerFieldMove(self: *TypeChecker, scope: *Scope, place: FieldPlace, moved_by: []const u8) TypeError!void {
         const sym = scope.lookup(place.root) orelse return;
+        try self.checkRepeatedCaptureMove(scope, place, sym, moved_by);
         const uid = self.moveRootUid(sym);
         self.pending_field_moves.append(.{ .place = place, .root_uid = uid, .moved_by = moved_by }) catch return TypeError.OutOfMemory;
     }
@@ -2782,6 +2803,7 @@ pub const TypeChecker = struct {
     /// phase, so their moves go straight into the committed set.
     fn commitFieldMove(self: *TypeChecker, scope: *Scope, place: FieldPlace, moved_by: []const u8) TypeError!void {
         const sym = scope.lookup(place.root) orelse return;
+        try self.checkRepeatedCaptureMove(scope, place, sym, moved_by);
         const uid = self.moveRootUid(sym);
         self.field_moves.append(.{ .place = place, .root_uid = uid, .moved_by = moved_by }) catch return TypeError.OutOfMemory;
     }
@@ -7658,6 +7680,7 @@ pub const TypeChecker = struct {
         expr: *ast.Node,
         scope: *Scope,
         contextual_params: []const *ast.Type,
+        usage: enum { at_most_once, per_element },
     ) TypeError!*ast.Type {
         if (expr.* != .closure_literal) return TypeError.TypeMismatch;
         const lit = &expr.closure_literal;
@@ -7696,6 +7719,9 @@ pub const TypeChecker = struct {
         defer self.arena_generation = previous_arena_generation;
         self.closure_depth += 1;
         defer self.closure_depth -= 1;
+        const outer_repeated = self.text_repeated_scope;
+        if (self.check_text_outputs and usage == .per_element) self.text_repeated_scope = closure_scope;
+        defer self.text_repeated_scope = outer_repeated;
         const ret_ty = try self.checkExpr(lit.body, closure_scope);
         const ty = try self.allocator.create(ast.Type);
         ty.* = .{ .closure = .{ .params = try param_types.toOwnedSlice(), .ret = ret_ty } };
@@ -12795,7 +12821,7 @@ pub const TypeChecker = struct {
                         if (lowering_rules.isMapCall(call)) {
                             if (call.args.len != 2) return TypeError.InvalidArgsCount;
                             const closure_ty = if (call.args[1].* == .closure_literal)
-                                try self.checkClosureLiteralWithContext(call.args[1], scope, &.{inner_ty})
+                                try self.checkClosureLiteralWithContext(call.args[1], scope, &.{inner_ty}, .at_most_once)
                             else
                                 try self.checkExpr(call.args[1], scope);
                             if (closure_ty.* != .closure) return TypeError.TypeMismatch;
@@ -12806,7 +12832,7 @@ pub const TypeChecker = struct {
                         if (lowering_rules.isAndThenCall(call)) {
                             if (call.args.len != 2) return TypeError.InvalidArgsCount;
                             const closure_ty = if (call.args[1].* == .closure_literal)
-                                try self.checkClosureLiteralWithContext(call.args[1], scope, &.{inner_ty})
+                                try self.checkClosureLiteralWithContext(call.args[1], scope, &.{inner_ty}, .at_most_once)
                             else
                                 try self.checkExpr(call.args[1], scope);
                             if (closure_ty.* != .closure) return TypeError.TypeMismatch;
@@ -12828,7 +12854,7 @@ pub const TypeChecker = struct {
                         if (lowering_rules.isUnwrapOrElseCall(call)) {
                             if (call.args.len != 2) return TypeError.InvalidArgsCount;
                             const closure_ty = if (call.args[1].* == .closure_literal)
-                                try self.checkClosureLiteralWithContext(call.args[1], scope, &.{})
+                                try self.checkClosureLiteralWithContext(call.args[1], scope, &.{}, .at_most_once)
                             else
                                 try self.checkExpr(call.args[1], scope);
                             if (closure_ty.* != .closure) return TypeError.TypeMismatch;
@@ -12853,7 +12879,7 @@ pub const TypeChecker = struct {
                             if (call.args.len != 2) return TypeError.InvalidArgsCount;
                             const err_ty = resultErrType(recv_ty) orelse return TypeError.TypeMismatch;
                             const closure_ty = if (call.args[1].* == .closure_literal)
-                                try self.checkClosureLiteralWithContext(call.args[1], scope, &.{ok_ty})
+                                try self.checkClosureLiteralWithContext(call.args[1], scope, &.{ok_ty}, .at_most_once)
                             else
                                 try self.checkExpr(call.args[1], scope);
                             if (closure_ty.* != .closure) return TypeError.TypeMismatch;
@@ -13645,7 +13671,7 @@ pub const TypeChecker = struct {
                     const target_ty = try self.checkExpr(call.args[0], scope);
                     const elem_ty = iterableElementType(target_ty) orelse return TypeError.TypeMismatch;
                     const closure_ty = if (call.args[1].* == .closure_literal)
-                        try self.checkClosureLiteralWithContext(call.args[1], scope, &.{elem_ty})
+                        try self.checkClosureLiteralWithContext(call.args[1], scope, &.{elem_ty}, .per_element)
                     else
                         try self.checkExpr(call.args[1], scope);
                     if (closure_ty.* != .closure) return TypeError.TypeMismatch;
@@ -13707,7 +13733,7 @@ pub const TypeChecker = struct {
                     const source_ty = try self.checkExpr(call.args[0], scope);
                     const elem_ty = if (arrayType(source_ty)) |arr| arr.elem else lowering_rules.vecLikeElementType(source_ty) orelse return TypeError.TypeMismatch;
                     const closure_ty = if (call.args[1].* == .closure_literal)
-                        try self.checkClosureLiteralWithContext(call.args[1], scope, &.{elem_ty})
+                        try self.checkClosureLiteralWithContext(call.args[1], scope, &.{elem_ty}, .per_element)
                     else
                         try self.checkExpr(call.args[1], scope);
                     if (closure_ty.* != .closure) return TypeError.TypeMismatch;
@@ -13730,7 +13756,7 @@ pub const TypeChecker = struct {
                     const source_ty = try self.checkExpr(call.args[0], scope);
                     const elem_ty = if (arrayType(source_ty)) |arr| arr.elem else lowering_rules.vecLikeElementType(source_ty) orelse return TypeError.TypeMismatch;
                     const closure_ty = if (call.args[1].* == .closure_literal)
-                        try self.checkClosureLiteralWithContext(call.args[1], scope, &.{elem_ty})
+                        try self.checkClosureLiteralWithContext(call.args[1], scope, &.{elem_ty}, .per_element)
                     else
                         try self.checkExpr(call.args[1], scope);
                     if (closure_ty.* != .closure) return TypeError.TypeMismatch;
@@ -13746,7 +13772,7 @@ pub const TypeChecker = struct {
                     const elem_ty = if (arrayType(source_ty)) |arr| arr.elem else lowering_rules.vecLikeElementType(source_ty) orelse return TypeError.TypeMismatch;
                     const init_ty = try self.checkExpr(call.args[1], scope);
                     const closure_ty = if (call.args[2].* == .closure_literal)
-                        try self.checkClosureLiteralWithContext(call.args[2], scope, &.{ init_ty, elem_ty })
+                        try self.checkClosureLiteralWithContext(call.args[2], scope, &.{ init_ty, elem_ty }, .per_element)
                     else
                         try self.checkExpr(call.args[2], scope);
                     if (closure_ty.* != .closure) return TypeError.TypeMismatch;
@@ -15425,4 +15451,43 @@ test "SLA text ownership: absent proof and initialized output have distinct diag
     var store = ast.Node{ .assign_stmt = .{ .target = &slot, .value = &text } };
     decl.body = &.{&store};
     try tc.planTextMacroOutput(&decl, &string, null);
+}
+
+test "SLA text ownership: per-element captures are read-only at owning transfer edges" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tc = TypeChecker.init(alloc);
+    defer tc.deinit();
+    tc.check_text_outputs = true;
+    const outer = try Scope.init(alloc, null);
+    defer outer.deinit();
+    const frame = try Scope.init(alloc, outer);
+    defer frame.deinit();
+    const body = try Scope.init(alloc, frame);
+    defer body.deinit();
+    const label = try tc.makeStringType();
+    var labels = ast.Type{ .array = .{ .elem = label, .len = 2 } };
+    try outer.define("label", label, false);
+    try outer.define("labels", &labels, false);
+    const owner = outer.lookupLocal("label").?;
+    const field = TypeChecker.FieldPlace{ .root = "labels", .segs = &.{"0"} };
+    tc.text_repeated_scope = frame;
+    try t.expectError(TypeError.CompileError, tc.consumeBinding(body, "label", owner, "argument"));
+    try t.expect(std.mem.startsWith(u8, tc.last_error, "ClosureCaptureMove:"));
+    try t.expectEqual(ValueState.active, owner.state);
+    try t.expectError(TypeError.CompileError, tc.registerFieldMove(body, field, "argument"));
+    try t.expectError(TypeError.CompileError, tc.commitFieldMove(body, field, "binding"));
+    try t.expect(std.mem.indexOf(u8, tc.last_error, "labels.0") != null);
+    try t.expectEqual(0, tc.pending_field_moves.items.len);
+    try t.expectEqual(0, tc.field_moves.items.len);
+    // A same-spelled callback parameter belongs to this invocation.
+    try frame.define("label", label, true);
+    try tc.consumeBinding(body, "label", body.lookup("label").?, "argument");
+    try t.expectEqual(ValueState.consumed, frame.lookupLocal("label").?.state);
+    try t.expectEqual(ValueState.active, owner.state);
+    tc.text_repeated_scope = null;
+    try tc.consumeBinding(outer, "label", owner, "argument");
+    try t.expectEqual(ValueState.consumed, owner.state);
 }
