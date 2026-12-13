@@ -452,7 +452,7 @@ pub const TypeChecker = struct {
     // A by-value move of a place `s.f` is recorded here so the moved
     // field (and any overlapping/an ancestor place) is Consumed while
     // disjoint sibling fields stay usable. Keyed by the root binding's
-    // Symbol pointer, so a shadowed name in another scope does not
+    // stable Symbol uid, so a shadowed name in another scope does not
     // inherit the move.
     field_moves: std.array_list.Managed(FieldMove),
     // Moves found while validating a call's argument places are staged
@@ -2758,9 +2758,21 @@ pub const TypeChecker = struct {
 
     /// Commit the current call's staged moves. Called after that call's
     /// argument expressions have been type-checked.
-    fn flushFieldMoves(self: *TypeChecker) void {
-        for (self.pending_field_moves.items) |entry| self.field_moves.append(entry) catch {};
-        self.pending_field_moves.clearRetainingCapacity();
+    fn flushFieldMoves(self: *TypeChecker, start: usize) TypeError!void {
+        // A nested argument call owns only its suffix. Its committed
+        // places become visible to the caller, but it must neither retire
+        // nor expose pending moves belonging to the surrounding call.
+        const batch = self.pending_field_moves.items[start..];
+        for (batch) |entry| {
+            for (self.field_moves.items) |other| {
+                if (entry.root_uid != other.root_uid or !fieldPlacesOverlap(entry.place, other.place)) continue;
+                self.setError("UseAfterMove: call to {s} cannot transfer {s}, already moved by {s}", .{ entry.moved_by, self.fieldPlaceDesc(entry.place), other.moved_by });
+                return TypeError.UseAfterMove;
+            }
+        }
+        // Never discard ownership information on allocation failure.
+        try self.field_moves.appendSlice(batch);
+        self.pending_field_moves.shrinkRetainingCapacity(start);
     }
 
     /// SEG1 (cxxxvii): commit a sub-position move immediately. Aggregate
@@ -4147,6 +4159,7 @@ pub const TypeChecker = struct {
         call_name: []const u8,
         callee: ?*const ast.FuncDecl,
         borrowed_mask: u64,
+        macro_moves: ?[]const control_flow_rules.MacroParamConsumption,
     ) TypeError!void {
         const ArgPlace = struct { borrowed: ?FieldPlace = null, plain: ?FieldPlace = null };
         var places = std.array_list.Managed(ArgPlace).init(self.allocator);
@@ -4223,6 +4236,32 @@ pub const TypeChecker = struct {
                         return TypeError.InvalidBorrow;
                     }
                 }
+            }
+        }
+        // Compare simultaneous transfers BEFORE committing any of the
+        // places. A macro's explicit moves refer to the caller's actual
+        // binding and projections, not its distinct formal names. A
+        // non-consuming output or read is not another transfer. Imported
+        // macros do not expose these local body effects.
+        for (places.items, 0..) |ap, i| {
+            const p = ap.plain orelse continue;
+            if (macro_moves) |effects| {
+                if (effects[i] != .always) continue;
+                if (p.segs.len == 0) {
+                    if (self.liveFieldBorrowConflict(scope, p)) |conflict| {
+                        self.setError("BorrowUseAfterInvalidation: macro {s} moves {s} while {s} is borrowed by {s}", .{ call_name, p.root, self.fieldPlaceDesc(conflict.place), conflict.borrower });
+                        return TypeError.BorrowUseAfterInvalidation;
+                    }
+                }
+            } else if (params == null or p.segs.len == 0) continue;
+            for (places.items[0..i], 0..) |earlier, j| {
+                const q = earlier.plain orelse continue;
+                if (macro_moves) |effects| {
+                    if (effects[j] != .always) continue;
+                } else if (q.segs.len == 0) continue;
+                if (!fieldPlacesOverlap(p, q)) continue;
+                self.setError("UseAfterMove: call to {s} would transfer overlapping places {s} and {s} in arguments {d} and {d}", .{ call_name, self.fieldPlaceDesc(q), self.fieldPlaceDesc(p), j + 1, i + 1 });
+                return TypeError.UseAfterMove;
             }
         }
         // SEG93: by-value move of ANY place (whole root, field, nested
@@ -6592,7 +6631,9 @@ pub const TypeChecker = struct {
         // View-types stage 1: pairwise field-place overlap validation
         // for this call's arguments (runs before per-arg checking so
         // overlapping borrows are reported as borrow conflicts).
-        try self.checkCallArgPlaceOverlaps(params, args[0..fixed_count], scope, call_name, self.funcs.get(call_name), 0);
+        const move_start = self.pending_field_moves.items.len;
+        errdefer self.pending_field_moves.shrinkRetainingCapacity(move_start);
+        try self.checkCallArgPlaceOverlaps(params, args[0..fixed_count], scope, call_name, self.funcs.get(call_name), 0, null);
         for (params, args[0..fixed_count], 0..) |param, arg, i| {
             // E_res: moving a view into a ^ parameter escapes it.
             if (param.is_move and self.isViewExpr(arg)) {
@@ -6712,7 +6753,7 @@ pub const TypeChecker = struct {
         }
         // SEG93: commit this call's field moves only after every
         // argument expression has been checked.
-        self.flushFieldMoves();
+        try self.flushFieldMoves(move_start);
     }
 
     fn checkStaticCallBySymbol(
@@ -9459,6 +9500,15 @@ pub const TypeChecker = struct {
         return count;
     }
 
+    // Keep the expression-output convention identical at a call and
+    // every nested forwarding hop. Never zip omitted output slots with
+    // the caller's shorter actual list.
+    fn userMacroOffset(mac: *const ast.MacroDecl, argc: usize) TypeError!usize {
+        if (argc == mac.params.len) return 0;
+        if (argc + 1 == mac.params.len and userMacroLeadingOutputCount(mac) == 1) return 1;
+        return TypeError.InvalidArgsCount;
+    }
+
     fn checkMacro(self: *TypeChecker, macro_decl: *ast.MacroDecl) !void {
         // E_res: same per-body reset as checkFunc/checkTest -- a
         // macro body is a body root and carries no borrow origin.
@@ -9584,7 +9634,8 @@ pub const TypeChecker = struct {
         return switch (node.*) {
             .call_expr => |call| blk: {
                 if (self.macros.get(call.func_name)) |nested| {
-                    for (call.args, 0..) |arg, index| {
+                    const offset = try userMacroOffset(nested, call.args.len);
+                    for (call.args, offset..) |arg, index| {
                         const root = rootIdentifier(arg) orelse continue;
                         if (!std.mem.eql(u8, root, name)) continue;
                         if (try self.macroParamIsTrySourceRecursive(nested, index, visiting)) break :blk true;
@@ -9653,7 +9704,8 @@ pub const TypeChecker = struct {
             .call_expr => |call| blk: {
                 var effect: control_flow_rules.MacroParamConsumption = .never;
                 if (self.macros.get(call.func_name)) |nested| {
-                    for (nested.params, call.args, 0..) |_, arg, index| {
+                    const offset = try userMacroOffset(nested, call.args.len);
+                    for (call.args, offset..) |arg, index| {
                         const root = rootIdentifier(arg) orelse continue;
                         if (!std.mem.eql(u8, root, name)) continue;
                         effect = control_flow_rules.sequenceMacroParamConsumption(effect, try self.macroParamConsumptionRecursive(nested, index, visiting));
@@ -13725,12 +13777,6 @@ pub const TypeChecker = struct {
 
                 // 4. Check user-defined macro calls
                 if (self.macros.get(call.func_name)) |mac| {
-                    // View-types stage 1: explicit borrow arguments to a
-                    // local macro get the same pairwise place-overlap
-                    // validation (macro params carry no borrow flags, so
-                    // only borrow-expression arguments are treated as
-                    // borrowed places).
-                    try self.checkCallArgPlaceOverlaps(null, call.args, scope, call.func_name, null, 0);
                     // J-4 (leading_output_convention, Jev
                     // slasl_macro_ruling j4): a user macro with exactly
                     // one leading output parameter (the same name rule
@@ -13739,26 +13785,29 @@ pub const TypeChecker = struct {
                     // expression whose type is the output parameter's
                     // declared type (J-3). Full-arity calls keep the
                     // statement form and return void.
-                    var param_offset: usize = 0;
+                    const param_offset = userMacroOffset(mac, call.args.len) catch |err| {
+                        self.setError("macro {s} expects {} args, got {}", .{ call.func_name, mac.params.len, call.args.len });
+                        return err;
+                    };
                     var expr_output_ty: ?*ast.Type = null;
-                    if (call.args.len == mac.params.len) {
-                        // Full statement form.
-                    } else if (call.args.len + 1 == mac.params.len and userMacroLeadingOutputCount(mac) == 1) {
-                        param_offset = 1;
+                    if (param_offset == 1) {
                         expr_output_ty = mac.declaredParamType(0) orelse {
                             self.setError("MacroExpressionOutputUntyped: macro `{s}` is used as an expression, so its leading output parameter `{s}` must declare a type (J-3 typed macro parameters)", .{ call.func_name, mac.params[0] });
                             return TypeError.TypeMismatch;
                         };
-                    } else {
-                        self.setError("macro {s} expects {} args, got {}", .{ call.func_name, mac.params.len, call.args.len });
-                        return TypeError.InvalidArgsCount;
                     }
+                    const effects = try self.allocator.alloc(control_flow_rules.MacroParamConsumption, call.args.len);
+                    defer self.allocator.free(effects);
+                    for (effects, param_offset..) |*effect, index| effect.* = try self.macroParamConsumption(mac, index);
+                    const move_start = self.pending_field_moves.items.len;
+                    errdefer self.pending_field_moves.shrinkRetainingCapacity(move_start);
+                    try self.checkCallArgPlaceOverlaps(null, call.args, scope, call.func_name, null, 0, effects);
                     var arg_types = std.array_list.Managed(*ast.Type).init(self.allocator);
                     defer arg_types.deinit();
                     for (call.args) |arg| {
                         try arg_types.append(try self.checkExpr(arg, scope));
                     }
-                    self.flushFieldMoves(); // SEG93: commit staged field moves
+                    try self.flushFieldMoves(move_start); // SEG93: commit staged field moves
                     // J-3 (typed_macro_params): an argument bound to a
                     // parameter with a declared type must match that
                     // type, under the same compatibility rule as plain
@@ -13795,7 +13844,7 @@ pub const TypeChecker = struct {
                     }
                     for (call.args, 0..) |arg, arg_index| {
                         const index = arg_index + param_offset;
-                        const consumption = try self.macroParamConsumption(mac, index);
+                        const consumption = effects[arg_index];
                         if (consumption == .never) continue;
                         if (consumption == .conditional) {
                             self.setError("MacroConditionalConsume: macro `{s}` consumes parameter `{s}` only on some control-flow paths", .{ call.func_name, mac.params[index] });
@@ -13803,8 +13852,12 @@ pub const TypeChecker = struct {
                         }
                         if (arg.* != .identifier) continue;
                         const sym = scope.lookup(arg.identifier) orelse return TypeError.UndefinedVariable;
-                        if (sym.state == .consumed) return TypeError.UseAfterMove;
+                        if (sym.state == .consumed) {
+                            self.setError("UseAfterMove: macro {s} consumes an already moved binding {s}", .{ call.func_name, arg.identifier });
+                            return TypeError.UseAfterMove;
+                        }
                         try self.consumeBinding(scope, arg.identifier, sym, "user macro move");
+                        sym.consumed_by_call = call.func_name;
                     }
                     if (expr_output_ty) |ty| return ty;
                     const ret = try self.allocator.create(ast.Type);
@@ -13818,13 +13871,15 @@ pub const TypeChecker = struct {
                     // come from the macro's declared masks and write
                     // capability is unknown, so identical-place overlaps
                     // are rejected.
-                    try self.checkCallArgPlaceOverlaps(null, call.args, scope, call.func_name, null, macro.borrowed_arg_mask | macro.address_slot_arg_mask);
+                    const move_start = self.pending_field_moves.items.len;
+                    errdefer self.pending_field_moves.shrinkRetainingCapacity(move_start);
+                    try self.checkCallArgPlaceOverlaps(null, call.args, scope, call.func_name, null, macro.borrowed_arg_mask | macro.address_slot_arg_mask, null);
                     var first_arg_ty: ?*ast.Type = null;
                     for (call.args, 0..) |arg, arg_index| {
                         const arg_ty = try self.checkExpr(arg, scope);
                         if (arg_index == 0) first_arg_ty = arg_ty;
                     }
-                    self.flushFieldMoves(); // SEG93: commit staged field moves
+                    try self.flushFieldMoves(move_start); // SEG93: commit staged field moves
                     if (call.args.len == macro.arity) {
                         const ret = try self.allocator.create(ast.Type);
                         ret.* = .{ .primitive = .void_type };
@@ -15141,4 +15196,135 @@ test "d10 summary: unknown-origin call result writes through all parameters" {
     const f_sum = tc.func_summaries.get(f_decl) orelse return error.TestUnexpectedResult;
     try std.testing.expect(f_sum.writes_through[0]);
     try std.testing.expect(f_sum.writes_through[1]);
+}
+
+test "SLA ownership ledger: a nested argument owns its suffix and respects shadowing" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var tc = TypeChecker.init(arena.allocator());
+    defer tc.deinit();
+    const outer = try Scope.init(arena.allocator(), null);
+    defer outer.deinit();
+    const inner = try Scope.init(arena.allocator(), outer);
+    defer inner.deinit();
+    var ty: ast.Type = .infer;
+    try outer.define("invoice", &ty, false);
+    try inner.define("invoice", &ty, false);
+    const left = TypeChecker.FieldPlace{ .root = "invoice", .segs = &.{"billing"} };
+    const right = TypeChecker.FieldPlace{ .root = "invoice", .segs = &.{"shipping"} };
+    try tc.registerFieldMove(outer, left, "outer");
+    const start = tc.pending_field_moves.items.len;
+    try tc.registerFieldMove(inner, left, "inner");
+    try tc.flushFieldMoves(start);
+    try t.expect(tc.fieldPlaceConsumed(inner, left));
+    try t.expect(!tc.fieldPlaceConsumed(outer, left));
+    try t.expectEqual(start, tc.pending_field_moves.items.len);
+    try tc.flushFieldMoves(0);
+    try t.expect(tc.fieldPlaceConsumed(outer, left));
+    try t.expect(!tc.fieldPlaceConsumed(outer, right));
+}
+
+test "SLA ownership ledger: move conflict is diagnosed before recording; siblings and copies remain legal" {
+    // Pure checker inputs, no executable program and no allocation of
+    // language-level resources. The two actual slots share one binding.
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var tc = TypeChecker.init(arena.allocator());
+    defer tc.deinit();
+    const scope = try Scope.init(arena.allocator(), null);
+    defer scope.deinit();
+    var item = ast.Type{ .user_defined = .{ .name = "String", .generics = &.{} } };
+    var array = ast.Type{ .array = .{ .elem = &item, .len = 2 } };
+    var scalar = ast.Type{ .primitive = .i64 };
+    try scope.define("entries", &array, false);
+    try scope.define("price", &scalar, true);
+    var root = ast.Node{ .identifier = "entries" };
+    var price = ast.Node{ .identifier = "price" };
+    var zero = ast.Node{ .literal = .{ .int_val = 0 } };
+    var one = ast.Node{ .literal = .{ .int_val = 1 } };
+    var left = ast.Node{ .index_expr = .{ .target = &root, .index = &zero } };
+    var right = ast.Node{ .index_expr = .{ .target = &root, .index = &one } };
+    const effects = [_]control_flow_rules.MacroParamConsumption{ .always, .always };
+    try t.expectError(TypeError.UseAfterMove, tc.checkCallArgPlaceOverlaps(null, &.{ &left, &left }, scope, "book", null, 0, &effects));
+    try t.expect(std.mem.indexOf(u8, tc.last_error, "UseAfterMove") != null);
+    try t.expectError(TypeError.UseAfterMove, tc.checkCallArgPlaceOverlaps(null, &.{ &root, &right }, scope, "book", null, 0, &effects));
+    try t.expectEqual(0, tc.pending_field_moves.items.len);
+    try t.expectEqual(0, tc.field_moves.items.len);
+    try tc.checkCallArgPlaceOverlaps(null, &.{ &price, &price }, scope, "quote", null, 0, &effects);
+    try t.expectEqual(0, tc.pending_field_moves.items.len);
+    try tc.checkCallArgPlaceOverlaps(null, &.{ &left, &right }, scope, "book", null, 0, &effects);
+    try tc.flushFieldMoves(0);
+    try t.expectEqual(2, tc.field_moves.items.len);
+}
+
+test "SLA ownership ledger: local macro output omission preserves the forwarded input position" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var tc = TypeChecker.init(arena.allocator());
+    defer tc.deinit();
+    var ty = ast.Type{ .primitive = .i64 };
+    var value = ast.Node{ .identifier = "value" };
+    var moved = ast.Node{ .move_expr = .{ .expr = &value } };
+    var nested = ast.MacroDecl{ .name = "transfer", .params = &.{ "out", "value" }, .param_types = &.{ &ty, &ty }, .body = &.{&moved} };
+    try tc.macros.put(nested.name, &nested);
+    var input = ast.Node{ .identifier = "input" };
+    var call = ast.Node{ .call_expr = .{ .func_name = "transfer", .generics = &.{}, .args = &.{&input} } };
+    const wrapper = ast.MacroDecl{ .name = "relay", .params = &.{ "out", "input" }, .body = &.{&call} };
+    try t.expectEqual(control_flow_rules.MacroParamConsumption.always, try tc.macroParamConsumption(&wrapper, 1));
+    try t.expectEqual(control_flow_rules.MacroParamConsumption.never, try tc.macroParamConsumption(&wrapper, 0));
+    try t.expectEqual(0, try TypeChecker.userMacroOffset(&nested, 2));
+    try t.expectEqual(1, try TypeChecker.userMacroOffset(&nested, 1));
+    try t.expectError(TypeError.InvalidArgsCount, TypeChecker.userMacroOffset(&nested, 0));
+}
+
+test "SLA ownership ledger: overlapping nested transfers do not commit a second entry" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var tc = TypeChecker.init(arena.allocator());
+    defer tc.deinit();
+    const scope = try Scope.init(arena.allocator(), null);
+    defer scope.deinit();
+    var ty: ast.Type = .infer;
+    try scope.define("invoice", &ty, false);
+    const whole = TypeChecker.FieldPlace{ .root = "invoice", .segs = &.{"billing"} };
+    const leaf = TypeChecker.FieldPlace{ .root = "invoice", .segs = &.{ "billing", "label" } };
+    try tc.registerFieldMove(scope, whole, "outer");
+    const start = tc.pending_field_moves.items.len;
+    try tc.registerFieldMove(scope, leaf, "inner");
+    try tc.flushFieldMoves(start);
+    try t.expectError(TypeError.UseAfterMove, tc.flushFieldMoves(0));
+    try t.expectEqual(1, tc.field_moves.items.len);
+    try t.expect(std.mem.indexOf(u8, tc.last_error, "inner") != null);
+}
+
+test "SLA ownership ledger: ordinary nested macro output and disjoint reads typecheck" {
+    const parser_mod = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const source =
+        \\macro take_label(out: String, value: String) {
+        \\    out = ^value;
+        \\}
+        \\macro ship(out: String, label: String) {
+        \\    out = take_label(label);
+        \\}
+        \\fn courier(value: String) -> String {
+        \\    return ship(value);
+        \\}
+        \\fn combine(left: i64, right: i64) -> i64 {
+        \\    return left + right;
+        \\}
+        \\fn total(values: [i64; 2]) -> i64 {
+        \\    return combine(values[0], values[1]);
+        \\}
+    ;
+    var parser = parser_mod.Parser.init(arena.allocator(), source);
+    const program = try parser.parseProgram();
+    var tc = TypeChecker.init(arena.allocator());
+    defer tc.deinit();
+    try tc.checkProgram(program);
 }
