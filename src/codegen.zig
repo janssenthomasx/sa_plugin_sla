@@ -5712,6 +5712,29 @@ pub const Codegen = struct {
         }
     }
 
+    // tuplefix-51229: an sret result register holds a pointer to a
+    // caller-frame stack slot. It may be read and retired inside the
+    // current function, but it must never escape as an owned heap
+    // value: a heap-variant return, or an owned call argument the
+    // callee drops, would hand the receiver a dangling stack pointer
+    // (free(): invalid size / munmap_chunk(): invalid pointer,
+    // gdb-proven on psa minim3 q4). Materialize a fresh heap shell
+    // holding the same scalar fields and retire the slot register.
+    fn materializeSretEscape(self: *Codegen, reg: []const u8, ty: ?*const ast.Type) CodegenError![]const u8 {
+        const ret_ty = ty orelse return reg;
+        if (!self.isSretReturnType(ret_ty)) return reg;
+        const resolved = self.resolveBindingName(reg);
+        if (!self.sret_result_regs.contains(reg) and !self.sret_result_regs.contains(resolved)) return reg;
+        const heap_reg = try self.newTmp();
+        self.outPrint("    {s} = alloc {}\n", .{ heap_reg, self.sretSlotSize(ret_ty) }) catch return CodegenError.CodegenError;
+        try self.emitCopySretScalarsInto(heap_reg, resolved, ret_ty);
+        if (!self.consumed_bindings.contains(resolved)) {
+            self.outPrint("    !{s}\n", .{resolved}) catch return CodegenError.CodegenError;
+            self.consumed_bindings.put(resolved, {}) catch return CodegenError.OutOfMemory;
+        }
+        return heap_reg;
+    }
+
     // DEFECT-A F-form: materialize the binding's true stack home — an
     // 8-byte stack_alloc cell whose content is the binding's record
     // address, created once at the binding point and living exactly as
@@ -12551,7 +12574,10 @@ pub const Codegen = struct {
                         }
                         self.outPrint("    return {s}\n", .{out_name}) catch return CodegenError.CodegenError;
                     } else {
-                        self.outPrint("    return {s}\n", .{tail_reg}) catch return CodegenError.CodegenError;
+                        // tuplefix-51229: same escape guard as the
+                        // return-statement path above.
+                        const ret_reg = try self.materializeSretEscape(tail_reg, f.ret_ty);
+                        self.outPrint("    return {s}\n", .{ret_reg}) catch return CodegenError.CodegenError;
                     }
                 }
             }
@@ -16560,6 +16586,19 @@ pub const Codegen = struct {
                 lowered = try self.canonicalizeCallArg(lowered, param.ty);
             }
         }
+        // tuplefix-51229: an owned argument whose register still
+        // holds an sret stack slot would be freed by the callee as a
+        // heap shell. Hand it a heap copy instead. Borrow arguments
+        // never transfer ownership, so they keep the slot pointer.
+        if (options.param) |param| {
+            if (!param.is_borrow) {
+                const base_reg = if (std.mem.startsWith(u8, lowered.reg, "^")) lowered.reg[1..] else lowered.reg;
+                const heap_reg = try self.materializeSretEscape(base_reg, param.ty);
+                if (!std.mem.eql(u8, heap_reg, base_reg)) {
+                    lowered.reg = heap_reg;
+                }
+            }
+        }
         return lowered;
     }
 
@@ -19877,7 +19916,11 @@ pub const Codegen = struct {
                     }
                     self.outPrint("    return {s}\n", .{out_name}) catch return CodegenError.CodegenError;
                 } else if (val_reg) |vr| {
-                    self.outPrint("    return {s}\n", .{vr}) catch return CodegenError.CodegenError;
+                    // tuplefix-51229: a heap-variant return of an sret
+                    // binding must hand the caller a heap shell, not
+                    // this frame's stack slot.
+                    const ret_reg = try self.materializeSretEscape(vr, self.current_fn_ret_ty);
+                    self.outPrint("    return {s}\n", .{ret_reg}) catch return CodegenError.CodegenError;
                 } else {
                     self.outPrint("    return\n", .{}) catch return CodegenError.CodegenError;
                 }
