@@ -226,7 +226,13 @@ fn bindingIsLocalToLoop(scope: *Scope, loop_scope: *Scope, name: []const u8) boo
 /// the checker validates and syntax_lowering.zig rewrites onto the
 /// sa_std task channel externs.
 pub const ChanCallKind = enum { new, send, recv, close, destroy, len, cap };
-pub const ChanCallInfo = struct { kind: ChanCallKind, payload_ty: *ast.Type };
+pub const ChanCallInfo = struct {
+    kind: ChanCallKind,
+    payload_ty: *ast.Type,
+    // Proven by the text checker for this specific send, not inferred
+    // from a source name or an internal temporary naming convention.
+    text_transferred_argument: ?*const ast.Node = null,
+};
 
 pub const TypeChecker = struct {
     pub const FunctionSignature = struct {
@@ -6433,6 +6439,16 @@ pub const TypeChecker = struct {
         return size;
     }
 
+    /// Only a successful by-value ownership check may nominate an
+    /// existing binding. Temporary and borrowed sources are not owners.
+    fn textTransferredChanArgument(self: *TypeChecker, arg: *const ast.Node, scope: *Scope) ?*const ast.Node {
+        if (!self.check_text_outputs or arg.* != .identifier) return null;
+        const sym = scope.lookup(arg.identifier) orelse return null;
+        if (sym.state != .consumed or !std.mem.eql(u8, sym.consumed_by_call orelse return null, "send")) return null;
+        if (isBorrowLikeType(sym.ty) or self.typeIsCopyValue(sym.ty) or !self.literalFieldOwnsHandles(sym.ty, 0)) return null;
+        return arg;
+    }
+
     /// Intrinsic Chan method dispatch. The receiver has already been
     /// checked by the caller (recv_node_ty flow). Returns null when
     /// the name is not a channel operation.
@@ -6473,7 +6489,11 @@ pub const TypeChecker = struct {
                 // be sent on a channel (goroutine boundary).
                 try self.checkArenaChanSend(call.args[1], arg_ty, scope);
                 try self.consumeCallArgIfMoved(scope, param, call.args[1], arg_ty, "send");
-                try self.chan_calls.put(expr, .{ .kind = .send, .payload_ty = payload_ty });
+                try self.chan_calls.put(expr, .{
+                    .kind = .send,
+                    .payload_ty = payload_ty,
+                    .text_transferred_argument = self.textTransferredChanArgument(call.args[1], scope),
+                });
                 return try self.makeVoidType();
             },
             .recv => {
@@ -15635,4 +15655,34 @@ test "SLA text ownership: one legal dispatch claims its literal through an alias
     const right = once.next().?;
     try t.expectEqualStrings("cargo", right.claim.place.root);
     try t.expect(TypeChecker.fieldMoveRecorded(tc.field_moves.items, right.claim));
+}
+
+test "SLA text ownership: channel transfer proof belongs to the consumed argument only" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tc = TypeChecker.init(alloc);
+    defer tc.deinit();
+    const scope = try Scope.init(alloc, null);
+    defer scope.deinit();
+    const label = try tc.makeStringType();
+    var labels = ast.Type{ .array = .{ .elem = label, .len = 2 } };
+    var count = ast.Type{ .primitive = .u64 };
+    var packet = ast.Node{ .identifier = "packet" };
+    var units = ast.Node{ .identifier = "units" };
+    try scope.define("packet", &labels, false);
+    try scope.define("units", &count, false);
+    tc.check_text_outputs = true;
+    try t.expect(tc.textTransferredChanArgument(&packet, scope) == null);
+    const param = ast.Param{ .name = "value", .ty = &labels, .is_borrow = false, .is_move = false };
+    try tc.consumeCallArgIfMoved(scope, param, &packet, &labels, "send");
+    try t.expect(tc.textTransferredChanArgument(&packet, scope) == &packet);
+    try t.expect(tc.textTransferredChanArgument(&units, scope) == null);
+    const child = try Scope.init(alloc, scope);
+    defer child.deinit();
+    try child.define("packet", &labels, false);
+    try t.expect(tc.textTransferredChanArgument(&packet, child) == null);
+    tc.check_text_outputs = false;
+    try t.expect(tc.textTransferredChanArgument(&packet, scope) == null);
 }

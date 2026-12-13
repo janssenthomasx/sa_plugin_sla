@@ -1,0 +1,17 @@
+@import "sa_std/task.sai"
+
+@test "ordinary buffered scalar keeps the sending counter"() {
+    let queue: Chan<u64> = Chan::new(2);
+    let counter: u64 = 11;
+    queue.send(counter);
+    queue.send(counter + 1);
+    let (first, done) = queue.recv();
+    if done { panic(7241); };
+    if first != 11 { panic(7242); };
+    let (second, done2) = queue.recv();
+    if done2 { panic(7243); };
+    if second != 12 { panic(7244); };
+    if counter != 11 { panic(7245); };
+    queue.close();
+    queue.destroy();
+}

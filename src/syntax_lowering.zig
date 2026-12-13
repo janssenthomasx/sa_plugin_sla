@@ -858,6 +858,14 @@ pub const Lowerer = struct {
         return try self.identNode(val_name, chan_ty);
     }
 
+    fn retireCopiedTextSource(self: *Lowerer, info: tc_mod.ChanCallInfo, source: *ast.Node, out: *std.array_list.Managed(*ast.Node)) LowerError!void {
+        const transferred = info.text_transferred_argument orelse return;
+        if (!self.tc.check_text_outputs or info.kind != .send or transferred != source or source.* != .identifier) {
+            return self.fail("internal: transferred channel source does not match the checked binding", .{});
+        }
+        try out.append(try self.forgetStmt(source.identifier, info.payload_ty));
+    }
+
     fn emitChanCall(self: *Lowerer, call_node: *ast.Node, info: tc_mod.ChanCallInfo, out: *std.array_list.Managed(*ast.Node)) LowerError!?*ast.Node {
         const call = call_node.call_expr;
         // Normalize a non-identifier receiver (field/index/deref
@@ -934,6 +942,12 @@ pub const Lowerer = struct {
                         // the checker ran, so no cleanup entry names
                         // it (DEF-TEXT31-CHAN-PAYLOAD-SV).
                         try out.append(try self.forgetStmt(bind_name, info.payload_ty));
+                    } else {
+                        // An already-bound aggregate can own the contents
+                        // copied into the slot, just like a fresh staging
+                        // temporary. Retire only the checked source, keeping
+                        // raw pointers, Copy values and projected places live.
+                        try self.retireCopiedTextSource(info, value_node, out);
                     }
                 }
                 const rc_name = try self.freshName("__ch_rc_");
@@ -1429,3 +1443,33 @@ pub const Lowerer = struct {
         }
     }
 };
+
+test "SLA text ownership: copied slot retires one checked source without a second drop" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tc = tc_mod.TypeChecker.init(alloc);
+    defer tc.deinit();
+    tc.check_text_outputs = true;
+    var lower = Lowerer.init(alloc, &tc);
+    var out = std.array_list.Managed(*ast.Node).init(alloc);
+    defer out.deinit();
+    var label = ast.Type{ .user_defined = .{ .name = "String", .generics = &.{} } };
+    var labels = ast.Type{ .array = .{ .elem = &label, .len = 2 } };
+    const source = try lower.identNode("bundle", &labels);
+    const accepted = tc_mod.ChanCallInfo{ .kind = .send, .payload_ty = &labels, .text_transferred_argument = source };
+    const copy = tc_mod.ChanCallInfo{ .kind = .send, .payload_ty = &labels };
+    try lower.retireCopiedTextSource(copy, source, &out);
+    try t.expectEqual(0, out.items.len);
+    const other_scope = try lower.identNode("bundle", &labels);
+    try t.expectError(error.LoweringFailed, lower.retireCopiedTextSource(accepted, other_scope, &out));
+    try t.expectEqual(0, out.items.len);
+    try lower.retireCopiedTextSource(accepted, source, &out);
+    try t.expectEqual(1, out.items.len);
+    const receipt = out.items[0].expr_stmt.call_expr;
+    try t.expectEqualStrings("mem", receipt.associated_target.?);
+    try t.expectEqualStrings("forget", receipt.func_name);
+    try t.expectEqualStrings("bundle", receipt.args[0].identifier);
+    try t.expect(tc.expr_types.get(receipt.args[0]) == &labels);
+}
