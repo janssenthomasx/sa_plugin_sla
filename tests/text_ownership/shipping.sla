@@ -1,0 +1,42 @@
+// Legal text-path ownership controls. From the repository root:
+// sla test tests/text_ownership/shipping.sla --no-cache --test-backend sa --no-incremental
+// Keep equal-length "First"/"Final": the value matters, not just its size.
+
+macro deliver(out: String, text: String) {
+    out = ^text;
+}
+macro relay(out: String, text: String) {
+    out = deliver(text);
+}
+macro relabel(out: String, first: String, second: String) {
+    out = ^first;
+    out = ^second;
+}
+fn courier(label: String) -> String {
+    return relay(label);
+}
+fn final_label(one: String, two: String) -> String {
+    return relabel(one, two);
+}
+fn label_width(text: &String, caption: String, include: bool) -> u64 {
+    let width: u64 = len(text);
+    if include {
+        width = width + len(caption);
+    };
+    return width;
+}
+@test "courier retains the full label"() {
+    let name: String = "North";
+    if !str_eq(courier(name), "North") { panic(7211); };
+}
+@test "one replacement returns the second full label"() {
+    let old: String = "First";
+    let fresh: String = "Final";
+    if !str_eq(final_label(old, fresh), "Final") { panic(7212); };
+}
+@test "borrowed label is shared on both normal branches"() {
+    let label: String = "Lake";
+    if label_width(&label, "East", true) != 8 { panic(7213); };
+    if label_width(&label, "South", false) != 4 { panic(7214); };
+    if !str_eq(label, "Lake") { panic(7215); };
+}

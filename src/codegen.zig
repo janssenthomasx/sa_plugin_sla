@@ -1918,7 +1918,14 @@ pub const Codegen = struct {
                     return;
                 }
                 if (free_container) {
-                    self.outPrint("    EXPAND VEC_FREE {s}\n", .{value_reg}) catch return CodegenError.CodegenError;
+                    // A String-only program need not have any Vec operations in
+                    // its source. Keep the String import alive when an implicit
+                    // replacement drop is the only reason it is needed.
+                    if (lowering_rules.isStringType(ty)) {
+                        self.outPrint("    EXPAND STRING_BUF_FREE {s}\n", .{value_reg}) catch return CodegenError.CodegenError;
+                    } else {
+                        self.outPrint("    EXPAND VEC_FREE {s}\n", .{value_reg}) catch return CodegenError.CodegenError;
+                    }
                     self.consumed_bindings.put(value_reg, {}) catch return CodegenError.OutOfMemory;
                 } else {
                     try self.emitRelease(value_reg);
@@ -19707,20 +19714,23 @@ pub const Codegen = struct {
                         _ = self.consumed_bindings.remove(target_name);
                     } else if (self.assigned_value_slots.contains(target_name)) {
                         _ = try self.releaseResultSlotRefCellHandle(target_name, false);
-                        const first_output_store = if (self.implicit_macro_output) |output|
-                            std.mem.eql(u8, output.slot, target_name) and output.first_stores.contains(stmt)
-                        else
-                            false;
+                        const output_slot = if (self.implicit_macro_output) |output| std.mem.eql(u8, output.slot, target_name) else false;
+                        const first_output_store = output_slot and self.implicit_macro_output.?.first_stores.contains(stmt);
                         if (!first_output_store) try self.emitOverwrittenPlaceDropText(stmt, assign.target, target_name, 0, target_ty);
                         self.outPrint("    store {s}+0, {s} as {s}\n", .{ target_name, stored_val_reg, typeString(target_ty) }) catch return CodegenError.CodegenError;
                         if (self.refcell_borrow_handles.contains(stored_val_reg)) {
                             try self.storeResultSlotTransferredValueState(target_name, stored_val_reg, target_ty, callArgNeedsRelease(assign.value));
                             try self.markConsumedBinding(stored_val_reg);
                         } else {
-                            // Same as finishStoredValueAfterSlotStore: by-value
-                            // non-Copy identifier assignment must emit `^src`
-                            // so branch merges see Consumed on the then path.
-                            try self.finishStoredValueAfterSlotStore(assign.value, target_ty, stored_val_reg);
+                            // The output slot store uses a bare register, even
+                            // for an explicit move. Retire that source exactly
+                            // as for the implicit move of the same identifier.
+                            // A projected place must not retire its whole root.
+                            const source = if (output_slot and assign.value.* == .move_expr and assign.value.move_expr.expr.* == .identifier)
+                                assign.value.move_expr.expr
+                            else
+                                assign.value;
+                            try self.finishStoredValueAfterSlotStore(source, target_ty, stored_val_reg);
                         }
                         _ = self.consumed_bindings.remove(target_name);
                     } else if (self.stack_alloc_bindings.contains(target_name)) {
@@ -28295,13 +28305,19 @@ test "SLA text ownership: initialize nested fresh outputs and drop a real predec
     const start = std.mem.indexOf(u8, sa, "@sla__courier(") orelse return error.TestUnexpectedResult;
     const split = std.mem.indexOfPos(u8, sa, start, "@sla__final_label(") orelse return error.TestUnexpectedResult;
     const relay = sa[start..split];
-    const drop = "EXPAND VEC_FREE ";
+    const drop = "EXPAND STRING_BUF_FREE ";
+    try std.testing.expectEqual(1, std.mem.count(u8, sa, "@import \"sa_std/string.sa\""));
+    try std.testing.expectEqual(0, std.mem.count(u8, sa, "EXPAND VEC_FREE "));
     try std.testing.expectEqual(0, std.mem.count(u8, relay, drop));
     try std.testing.expectEqual(2, std.mem.count(u8, relay, "store "));
     try std.testing.expectEqual(2, std.mem.count(u8, relay, "load "));
+    try std.testing.expectEqual(1, std.mem.count(u8, relay, "    ^label\n"));
+    try std.testing.expect(std.mem.indexOf(u8, relay, "store ").? < std.mem.indexOf(u8, relay, "    ^label\n").?);
     try std.testing.expect(std.mem.indexOf(u8, relay, "store ").? < std.mem.indexOf(u8, relay, "load ").?);
     const body = sa[split..];
     try std.testing.expectEqual(1, std.mem.count(u8, body, drop));
+    try std.testing.expectEqual(1, std.mem.count(u8, body, "    ^one\n"));
+    try std.testing.expectEqual(1, std.mem.count(u8, body, "    ^two\n"));
     const pos = std.mem.indexOf(u8, body, drop).?;
     try std.testing.expect(std.mem.indexOf(u8, body[0..pos], "store ") != null);
     try std.testing.expect(std.mem.indexOf(u8, body[pos..], "store ") != null);
