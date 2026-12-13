@@ -224,6 +224,7 @@ pub const Codegen = struct {
     macro_local_idx: usize,
     macro_inline_depth: usize,
     active_inline_macro: ?*const ast.MacroDecl,
+    implicit_macro_output: ?*const OutputInitialization = null,
     active_macro_try_cleanup: ?[]const []const u8,
     macro_locals: std.StringHashMap([]const u8),
     macro_arg_exprs: std.StringHashMap(*const ast.Node),
@@ -1017,6 +1018,14 @@ pub const Codegen = struct {
     const PreboundMacroArg = struct {
         reg: []const u8,
         ty: ?*const ast.Type,
+        owned_output: ?*const OutputInitialization,
+    };
+
+    // An implicit result slot belongs only to this expansion. The same
+    // declaration invoked explicitly still has its normal old-value drops.
+    const OutputInitialization = struct {
+        slot: []const u8,
+        first_stores: std.AutoHashMap(*const ast.Node, void),
     };
 
     fn genUserMacroCallInlineWithCleanupKey(
@@ -1109,6 +1118,9 @@ pub const Codegen = struct {
 
         self.macro_inline_depth += 1;
         defer self.macro_inline_depth -= 1;
+        const previous_output = self.implicit_macro_output;
+        self.implicit_macro_output = if (prebound_first) |pre| pre.owned_output else null;
+        defer self.implicit_macro_output = previous_output;
         const previous_inline_macro = self.active_inline_macro;
         self.active_inline_macro = macro_decl;
         defer self.active_inline_macro = previous_inline_macro;
@@ -1193,7 +1205,21 @@ pub const Codegen = struct {
         for (call.args) |arg| try full_args.append(@constCast(arg));
         var full_call = call.*;
         full_call.args = full_args.items;
-        try self.genUserMacroCallInlinePrebound(macro_decl, &full_call, call, .{ .reg = slot, .ty = result_ty }, hoisted_allocs);
+        var output = OutputInitialization{
+            .slot = slot,
+            .first_stores = std.AutoHashMap(*const ast.Node, void).init(self.allocator),
+        };
+        defer output.first_stores.deinit();
+        self.tc.planTextMacroOutput(macro_decl, result_ty, &output.first_stores) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            self.tc.setCodegenDiag("{s}", .{self.tc.last_error});
+            return error.CodegenError;
+        };
+        try self.genUserMacroCallInlinePrebound(macro_decl, &full_call, call, .{
+            .reg = slot,
+            .ty = result_ty,
+            .owned_output = if (output.first_stores.count() != 0) &output else null,
+        }, hoisted_allocs);
 
         const result_reg = try self.newTmp();
         self.outPrint("    {s} = load {s}+0 as {s}\n", .{ result_reg, slot, typeString(result_ty) }) catch return CodegenError.CodegenError;
@@ -19645,7 +19671,11 @@ pub const Codegen = struct {
                         _ = self.consumed_bindings.remove(target_name);
                     } else if (self.assigned_value_slots.contains(target_name)) {
                         _ = try self.releaseResultSlotRefCellHandle(target_name, false);
-                        try self.emitOverwrittenPlaceDropText(stmt, assign.target, target_name, 0, target_ty);
+                        const first_output_store = if (self.implicit_macro_output) |output|
+                            std.mem.eql(u8, output.slot, target_name) and output.first_stores.contains(stmt)
+                        else
+                            false;
+                        if (!first_output_store) try self.emitOverwrittenPlaceDropText(stmt, assign.target, target_name, 0, target_ty);
                         self.outPrint("    store {s}+0, {s} as {s}\n", .{ target_name, stored_val_reg, typeString(target_ty) }) catch return CodegenError.CodegenError;
                         if (self.refcell_borrow_handles.contains(stored_val_reg)) {
                             try self.storeResultSlotTransferredValueState(target_name, stored_val_reg, target_ty, callArgNeedsRelease(assign.value));
@@ -28193,4 +28223,50 @@ test "set code generation" {
     try std.testing.expect(std.mem.indexOf(u8, sa_code, "EXPAND BTREE_SET_CONTAINS") != null);
     try std.testing.expect(std.mem.indexOf(u8, sa_code, "EXPAND SET_LEN") != null);
     try std.testing.expect(std.mem.indexOf(u8, sa_code, "EXPAND BTREE_SET_LEN") != null);
+}
+
+test "SLA text ownership: initialize nested fresh outputs and drop a real predecessor once" {
+    const source =
+        \\macro deliver(out: String, text: String) {
+        \\    out = ^text;
+        \\}
+        \\macro relay(out: String, text: String) {
+        \\    out = deliver(text);
+        \\}
+        \\macro relabel(out: String, first: String, second: String) {
+        \\    out = ^first;
+        \\    out = ^second;
+        \\}
+        \\fn courier(label: String) -> String {
+        \\    return relay(label);
+        \\}
+        \\fn final_label(one: String, two: String) -> String {
+        \\    return relabel(one, two);
+        \\}
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var p = @import("parser.zig").Parser.init(alloc, source);
+    const prog = try p.parseProgram();
+    var tc = type_checker.TypeChecker.init(alloc);
+    defer tc.deinit();
+    tc.check_text_outputs = true;
+    try tc.checkProgram(prog);
+    var cg = Codegen.init(alloc, &tc);
+    defer cg.deinit();
+    const sa = try cg.generate(prog);
+    const start = std.mem.indexOf(u8, sa, "@sla__courier(") orelse return error.TestUnexpectedResult;
+    const split = std.mem.indexOfPos(u8, sa, start, "@sla__final_label(") orelse return error.TestUnexpectedResult;
+    const relay = sa[start..split];
+    const drop = "EXPAND VEC_FREE ";
+    try std.testing.expectEqual(0, std.mem.count(u8, relay, drop));
+    try std.testing.expectEqual(2, std.mem.count(u8, relay, "store "));
+    try std.testing.expectEqual(2, std.mem.count(u8, relay, "load "));
+    try std.testing.expect(std.mem.indexOf(u8, relay, "store ").? < std.mem.indexOf(u8, relay, "load ").?);
+    const body = sa[split..];
+    try std.testing.expectEqual(1, std.mem.count(u8, body, drop));
+    const pos = std.mem.indexOf(u8, body, drop).?;
+    try std.testing.expect(std.mem.indexOf(u8, body[0..pos], "store ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body[pos..], "store ") != null);
 }

@@ -703,6 +703,7 @@ pub fn runSlaCommandImpl(
 
         stage_start = sio.nanoTimestamp();
         var tc = type_checker_mod.TypeChecker.init(allocator);
+        tc.check_text_outputs = true;
         defer tc.deinit();
 
         loadImportedContractsFromResolvedImports(&tc, allocator, contract_imports.items, noCacheFor(options, args[options.passthrough_start..])) catch |err| {

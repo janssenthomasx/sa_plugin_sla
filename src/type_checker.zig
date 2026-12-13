@@ -281,6 +281,8 @@ pub const TypeChecker = struct {
     // generated pending return. Ready paths retain their ordinary state.
     await_cleanups: std.AutoHashMap(*const ast.Node, std.array_list.Managed([]const u8)),
     macro_call_try_cleanups: std.AutoHashMap(*const ast.CallExpr, std.array_list.Managed([]const u8)),
+    // Opt in at the text check/build entrances only.
+    check_text_outputs: bool = false,
     // Maps a branch end to the variables to release for Phi resolution
     phi_cleanups: std.AutoHashMap(*const ast.Node, std.array_list.Managed([]const u8)),
     // Maps a function declaration to the root-scope variables still
@@ -9509,6 +9511,57 @@ pub const TypeChecker = struct {
         return TypeError.InvalidArgsCount;
     }
 
+    /// Prove the first complete write along every path into an owned
+    /// implicit output. No "first assignment encountered while emitting":
+    /// a different arm has a different first store. After initialization
+    /// the ordinary rebind/drop rules apply. Indirect, conditional-only
+    /// and loop-carried initialization need an explicit output instead.
+    fn markOutputInitializers(first_stores: ?*std.AutoHashMap(*const ast.Node, void), body: []const *ast.Node, output: []const u8) TypeError!bool {
+        for (body) |stmt| {
+            const node = if (stmt.* == .expr_stmt) stmt.expr_stmt else stmt;
+            if (lowering_rules.sharedNodeBindsIdentifier(node, output)) return TypeError.UseBeforeInit;
+            switch (node.*) {
+                .assign_stmt => |a| {
+                    if (a.target.* == .identifier and std.mem.eql(u8, a.target.identifier, output)) {
+                        if (lowering_rules.sharedNodeUsesIdentifier(a.value, output)) return TypeError.UseBeforeInit;
+                        if (first_stores) |stores| try stores.put(node, {});
+                        return true;
+                    }
+                },
+                .block_stmt => |block| {
+                    if (try markOutputInitializers(first_stores, block.body, output)) return true;
+                    continue;
+                },
+                .if_expr => |branch| {
+                    if (branch.let_chain != null or lowering_rules.sharedNodeUsesIdentifier(branch.cond, output)) return TypeError.UseBeforeInit;
+                    const left = try markOutputInitializers(first_stores, branch.then_block, output);
+                    const right = if (branch.else_block) |other| try markOutputInitializers(first_stores, other, output) else false;
+                    if (left != right) return TypeError.UseBeforeInit;
+                    if (left) return true;
+                    continue;
+                },
+                .let_stmt, .const_stmt, .var_stmt, .let_destructure_stmt, .call_expr, .for_stmt, .while_stmt => {},
+                else => return TypeError.UseBeforeInit,
+            }
+            if (lowering_rules.sharedNodeUsesIdentifier(node, output)) return TypeError.UseBeforeInit;
+        }
+        return false;
+    }
+
+    /// Check runs with no store map. A text expansion records the
+    /// exact same decision per statement in its own private map.
+    pub fn planTextMacroOutput(self: *TypeChecker, mac: *const ast.MacroDecl, result_ty: *const ast.Type, first_stores: ?*std.AutoHashMap(*const ast.Node, void)) TypeError!void {
+        if ((try self.planValueDrop(result_ty)).* == .none) return;
+        const initialized = markOutputInitializers(first_stores, mac.body, mac.params[0]) catch |err| switch (err) {
+            error.UseBeforeInit => false,
+            else => return err,
+        };
+        if (!initialized) {
+            self.setError("MacroOutputNotInitialized: macro {s} needs a definite first write to owned output {s}; otherwise pass an initialized output explicitly", .{ mac.name, mac.params[0] });
+            return TypeError.UseBeforeInit;
+        }
+    }
+
     fn checkMacro(self: *TypeChecker, macro_decl: *ast.MacroDecl) !void {
         // E_res: same per-body reset as checkFunc/checkTest -- a
         // macro body is a body root and carries no borrow origin.
@@ -13795,6 +13848,7 @@ pub const TypeChecker = struct {
                             self.setError("MacroExpressionOutputUntyped: macro `{s}` is used as an expression, so its leading output parameter `{s}` must declare a type (J-3 typed macro parameters)", .{ call.func_name, mac.params[0] });
                             return TypeError.TypeMismatch;
                         };
+                        if (self.check_text_outputs) try self.planTextMacroOutput(mac, expr_output_ty.?, null);
                     }
                     const effects = try self.allocator.alloc(control_flow_rules.MacroParamConsumption, call.args.len);
                     defer self.allocator.free(effects);
@@ -15327,4 +15381,48 @@ test "SLA ownership ledger: ordinary nested macro output and disjoint reads type
     var tc = TypeChecker.init(arena.allocator());
     defer tc.deinit();
     try tc.checkProgram(program);
+}
+
+test "SLA text ownership: independent branch initializers and a later replacement" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var proof = std.AutoHashMap(*const ast.Node, void).init(arena.allocator());
+    defer proof.deinit();
+    var dest = ast.Node{ .identifier = "output" };
+    var first = ast.Node{ .identifier = "north" };
+    var second = ast.Node{ .identifier = "south" };
+    var final = ast.Node{ .identifier = "winner" };
+    var a = ast.Node{ .assign_stmt = .{ .target = &dest, .value = &first } };
+    var b = ast.Node{ .assign_stmt = .{ .target = &dest, .value = &second } };
+    var replace = ast.Node{ .assign_stmt = .{ .target = &dest, .value = &final } };
+    var test_flag = ast.Node{ .identifier = "flag" };
+    var choice = ast.Node{ .if_expr = .{ .cond = &test_flag, .then_block = &.{&a}, .else_block = &.{&b} } };
+    var stmt = ast.Node{ .expr_stmt = &choice };
+    try std.testing.expect(try TypeChecker.markOutputInitializers(&proof, &.{ &stmt, &replace }, "output"));
+    try std.testing.expectEqual(2, proof.count());
+    try std.testing.expect(proof.contains(&a));
+    try std.testing.expect(proof.contains(&b));
+    try std.testing.expect(!proof.contains(&replace));
+    proof.clearRetainingCapacity();
+    choice.if_expr.else_block = null;
+    try std.testing.expectError(TypeError.UseBeforeInit, TypeChecker.markOutputInitializers(&proof, &.{&stmt}, "output"));
+    try std.testing.expect(!try TypeChecker.markOutputInitializers(&proof, &.{}, "output"));
+    try std.testing.expectError(TypeError.UseBeforeInit, TypeChecker.markOutputInitializers(null, &.{&stmt}, "output"));
+}
+
+test "SLA text ownership: absent proof and initialized output have distinct diagnostics" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var tc = TypeChecker.init(arena.allocator());
+    defer tc.deinit();
+    try std.testing.expect(!tc.check_text_outputs);
+    const string = ast.Type{ .user_defined = .{ .name = "String", .generics = &.{} } };
+    var decl = ast.MacroDecl{ .name = "label", .params = &.{"out"}, .body = &.{} };
+    try std.testing.expectError(TypeError.UseBeforeInit, tc.planTextMacroOutput(&decl, &string, null));
+    try std.testing.expect(std.mem.startsWith(u8, tc.last_error, "MacroOutputNotInitialized: macro label"));
+    var slot = ast.Node{ .identifier = "out" };
+    var text = ast.Node{ .identifier = "text" };
+    var store = ast.Node{ .assign_stmt = .{ .target = &slot, .value = &text } };
+    decl.body = &.{&store};
+    try tc.planTextMacroOutput(&decl, &string, null);
 }

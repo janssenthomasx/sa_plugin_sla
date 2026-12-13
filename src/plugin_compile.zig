@@ -956,6 +956,7 @@ pub fn compileSlaToSaStringWithOptions(
     var mono = monomorphizer_mod.Monomorphizer.init(allocator);
     defer mono.deinit();
     var tc = type_checker_mod.TypeChecker.init(allocator);
+    tc.check_text_outputs = true;
     defer tc.deinit();
     var closure = std.array_list.Managed([]const u8).init(allocator);
     defer closure.deinit();
