@@ -1,0 +1,27 @@
+fn regular_rate(weight: u64) -> u64 {
+    let packing: u64 = 2;
+    return packing + weight;
+}
+
+fn tail_rate(weight: u64) -> u64 {
+    let packing: u64 = 2;
+    packing + weight
+}
+
+fn rated_zone(local: bool) -> u64 {
+    if local {
+        return 7;
+    } else {
+        return 11;
+    };
+}
+
+@test "declared return and implicit tail quote the same rate"() {
+    if regular_rate(5) != 7 { panic(7251); };
+    if tail_rate(5) != 7 { panic(7252); };
+}
+
+@test "both ordinary branch outcomes provide a declared value"() {
+    if rated_zone(true) != 7 { panic(7253); };
+    if rated_zone(false) != 11 { panic(7254); };
+}

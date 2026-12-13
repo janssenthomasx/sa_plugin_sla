@@ -10021,6 +10021,17 @@ pub const TypeChecker = struct {
         // DEF deep-drop batch: place-taint pass over the checked body.
         try self.computeDropTaint(func.body);
 
+        // A synchronous text function has no value-producing epilogue.
+        // A trailing expression is checked against the declared type below.
+        // Async state machines have their own pending/ready rules.
+        if (self.check_text_outputs and !func.is_async and !isPrimitiveType(func.ret_ty, .void_type) and
+            (func.body.len == 0 or func.body[func.body.len - 1].* != .expr_stmt) and
+            textCanReachValueEnd(func.body))
+        {
+            self.setError("MissingReturn: function '{s}' can reach the end without a value of type {s}; return a value or use a tail expression", .{ func.name, typeDesc(func.ret_ty) });
+            return TypeError.TypeMismatch;
+        }
+
         if (!isPrimitiveType(func.ret_ty, .void_type) and func.body.len > 0) {
             const last = func.body[func.body.len - 1];
             if (last.* == .expr_stmt and !stmtTerminates(last)) {
@@ -10134,6 +10145,33 @@ pub const TypeChecker = struct {
             cleanup_list.deinit();
         }
         return scope;
+    }
+
+    /// Reachability of the function end, not the last basic block.
+    /// A terminating prefix is decisive even with dead statements after it.
+    /// A nested block's final value is not an implicit function return.
+    fn textCanReachValueEnd(body: []const *ast.Node) bool {
+        for (body) |stmt| {
+            if (stmtTerminates(stmt)) return false;
+            switch (stmt.*) {
+                .block_stmt => |blk| if (!textCanReachValueEnd(blk.body)) return false,
+                .arena_stmt => |blk| if (!textCanReachValueEnd(blk.body)) return false,
+                .while_stmt => |loop| {
+                    if (loop.let_pattern == null and loop.cond.* == .literal and
+                        loop.cond.literal == .bool_val and loop.cond.literal.bool_val and
+                        !lowering_rules.blockContainsCurrentLoopBreak(loop.body)) return false;
+                },
+                .select_stmt => |sel| {
+                    if (sel.default_body) |b| if (textCanReachValueEnd(b)) continue;
+                    if (sel.timeout_body) |b| if (textCanReachValueEnd(b)) continue;
+                    for (sel.cases) |arm| {
+                        if (textCanReachValueEnd(arm.body)) break;
+                    } else return false;
+                },
+                else => {},
+            }
+        }
+        return true;
     }
 
     fn blockTerminates(body: []const *ast.Node) bool {
@@ -15685,4 +15723,53 @@ test "SLA text ownership: channel transfer proof belongs to the consumed argumen
     try t.expect(tc.textTransferredChanArgument(&packet, child) == null);
     tc.check_text_outputs = false;
     try t.expect(tc.textTransferredChanArgument(&packet, scope) == null);
+}
+
+test "SLA text returns: declaration, empty and statement-only bodies have distinct requirements" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var tc = TypeChecker.init(arena.allocator());
+    defer tc.deinit();
+    tc.check_text_outputs = true;
+    var rate = ast.Type{ .primitive = .u64 };
+    var fee = ast.FuncDecl{
+        .name = "parcel_rate",
+        .is_decl_only = true,
+        .is_inline = false,
+        .generics = &.{},
+        .params = &.{},
+        .ret_ty = &rate,
+        .body = &.{},
+    };
+    try tc.checkFunc(&fee);
+    fee.is_decl_only = false;
+    try t.expectError(TypeError.TypeMismatch, tc.checkFunc(&fee));
+    try t.expect(std.mem.indexOf(u8, tc.last_error, "MissingReturn: function 'parcel_rate'") != null);
+    var base = ast.Node{ .literal = .{ .int_val = 7 } };
+    var local = ast.Node{ .let_stmt = .{ .name = "base", .ty = &rate, .value = &base } };
+    fee.body = &.{&local};
+    tc.last_error = "";
+    try t.expectError(TypeError.TypeMismatch, tc.checkFunc(&fee));
+    try t.expect(std.mem.indexOf(u8, tc.last_error, "MissingReturn: function 'parcel_rate'") != null);
+    var nothing = ast.Type{ .primitive = .void_type };
+    fee.ret_ty = &nothing;
+    try tc.checkFunc(&fee);
+}
+
+test "SLA text returns: an early return or a diverging block does not fall through" {
+    const t = std.testing;
+    var basis = ast.Node{ .literal = .{ .int_val = 7 } };
+    var value = ast.Node{ .return_stmt = .{ .value = &basis } };
+    var local = ast.Node{ .let_stmt = .{ .name = "base", .ty = null, .value = &basis } };
+    var block = ast.Node{ .block_stmt = .{ .body = &.{ &value, &local } } };
+    try t.expect(!TypeChecker.textCanReachValueEnd(&.{&block}));
+    block.block_stmt.body = &.{&local};
+    try t.expect(TypeChecker.textCanReachValueEnd(&.{&block}));
+    var condition = ast.Node{ .literal = .{ .bool_val = true } };
+    var loop = ast.Node{ .while_stmt = .{ .cond = &condition, .body = &.{&local} } };
+    try t.expect(!TypeChecker.textCanReachValueEnd(&.{&loop}));
+    var leave = ast.Node{ .break_stmt = .{} };
+    loop.while_stmt.body = &.{&leave};
+    try t.expect(TypeChecker.textCanReachValueEnd(&.{&loop}));
 }
