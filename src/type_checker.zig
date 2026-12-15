@@ -77,6 +77,11 @@ pub const Symbol = struct {
     // released the shell at scope exit; excluding it leaks the
     // register, trap 1012).
     match_shell_cleanup: bool = false,
+    // G2 / P0-A (const): a module-level `const` declaration. Its handle
+    // points at static bytes and is never owned. Pattern bindings, loop
+    // variables and closure params are also `is_const` (immutable) but
+    // do own or borrow real values, so they must not match this.
+    is_module_const: bool = false,
     // F2-A arena batch (C1): ownership-domain label of this binding.
     // 0 is the ordinary heap domain; a nonzero id names the arena block
     // (or @arena function body) the binding was declared in. The label
@@ -7580,6 +7585,25 @@ pub const TypeChecker = struct {
         return true;
     }
 
+    /// G2 / P0-A: `o.unwrap()` moves an owned payload out of the Option /
+    /// Result binding `o`; the emitters already forget the shell. Without
+    /// this, a second `o.unwrap()` (or any later use of `o`) re-reads the
+    /// moved payload: empty output / free(): invalid pointer at run time.
+    /// A Copy payload or a borrowed receiver moves nothing.
+    fn consumeUnwrapReceiver(self: *TypeChecker, scope: *Scope, recv: *const ast.Node, payload_ty: *ast.Type) TypeError!void {
+        if (recv.* != .identifier) return;
+        if (payload_ty.* == .infer or self.typeIsCopyValue(payload_ty)) return;
+        const sym = scope.lookup(recv.identifier) orelse return;
+        if (sym.is_const or sym.state != .active) return;
+        if (isBorrowLikeType(sym.ty)) return;
+        try self.consumeBinding(scope, recv.identifier, sym, "unwrap");
+        sym.consumed_by_call = "unwrap";
+        // The payload moved out; the Option/Result shell register is still
+        // live and scope-exit cleanup must keep retiring it (same contract
+        // as a match scrutinee whose payload a case extracted).
+        sym.match_shell_cleanup = true;
+    }
+
     fn consumeCallArgIfMoved(
         self: *TypeChecker,
         scope: *Scope,
@@ -7604,7 +7628,18 @@ pub const TypeChecker = struct {
         if (self.callArgShallowCopyPreserved(arg, param, arg_ty)) return;
         if (self.enumPayloadIsCopy(arg_ty)) return;
         const sym = scope.lookup(arg.identifier) orelse return;
-        if (sym.is_const) return;
+        if (sym.is_const) {
+            if (!sym.is_module_const) return;
+            // G2 / P0-A (const): a constant's handle points at static
+            // bytes; moving it into an owning parameter would let the
+            // callee release them (the SA layer refuses the build with
+            // StackEscape). Refuse at check, once or twice alike.
+            if (self.literalFieldOwnsHandles(arg_ty, 0)) {
+                self.setError("UseAfterMove: constant `{s}` cannot be moved into `{s}`: a const value is never owned - pass `&{s}` or an explicit copy (`{s}.clone()`)", .{ arg.identifier, call_name, arg.identifier, arg.identifier });
+                return TypeError.UseAfterMove;
+            }
+            return;
+        }
         if (sym.state != .active) return;
         // REG-BR-6 self-assignment tail form (`x = f(x, ..)`): the
         // assignment redefines the binding immediately after the
@@ -9506,6 +9541,7 @@ pub const TypeChecker = struct {
                     return TypeError.TypeMismatch;
                 }
                 try self.defineSymbol(global_scope, c.name, declared_ty, true);
+                if (global_scope.lookupLocal(c.name)) |sym| sym.is_module_const = true;
             }
         }
 
@@ -9832,6 +9868,125 @@ pub const TypeChecker = struct {
                 break :blk false;
             },
             else => false,
+        };
+    }
+
+    /// Sequence two transfers of the same binding; a second by-value
+    /// transfer after one that may already have happened is a double move.
+    fn transferSeq(double: *bool, left: control_flow_rules.MacroParamConsumption, right: control_flow_rules.MacroParamConsumption) control_flow_rules.MacroParamConsumption {
+        if (left != .never and right != .never) double.* = true;
+        return control_flow_rules.sequenceMacroParamConsumption(left, right);
+    }
+
+    /// G2 / P0-B: does the macro body pass parameter `param_index`, as
+    /// a bare identifier, to a by-value parameter that takes ownership of
+    /// a value of type `arg_ty`? Same control-flow combination as the
+    /// `^v` analysis (a loop or one-sided branch is conditional).
+    fn macroParamValueTransfer(self: *TypeChecker, macro_decl: *const ast.MacroDecl, param_index: usize, arg_ty: *ast.Type, double: *bool) TypeError!control_flow_rules.MacroParamConsumption {
+        if (arg_ty.* == .infer) return .never;
+        if (param_index >= macro_decl.params.len) return .never;
+        var visiting = std.AutoHashMap(MacroConsumptionKey, void).init(self.allocator);
+        defer visiting.deinit();
+        return try self.macroValueTransferRecursive(macro_decl, param_index, arg_ty, &visiting, double);
+    }
+
+    fn macroValueTransferRecursive(
+        self: *TypeChecker,
+        macro_decl: *const ast.MacroDecl,
+        param_index: usize,
+        arg_ty: *ast.Type,
+        visiting: *std.AutoHashMap(MacroConsumptionKey, void),
+        double: *bool,
+    ) TypeError!control_flow_rules.MacroParamConsumption {
+        if (param_index >= macro_decl.params.len) return .never;
+        const key = MacroConsumptionKey{ .macro_decl = macro_decl, .param_index = param_index };
+        if (visiting.contains(key)) return .never;
+        try visiting.put(key, {});
+        defer _ = visiting.remove(key);
+        const name = macro_decl.params[param_index];
+        var effect: control_flow_rules.MacroParamConsumption = .never;
+        for (macro_decl.body) |node| {
+            effect = transferSeq(double, effect, try self.macroNodeValueTransfer(node, name, arg_ty, visiting, double));
+        }
+        return effect;
+    }
+
+    fn macroArgTakesOwnership(self: *TypeChecker, arg: *const ast.Node, param: ast.Param, arg_ty: *ast.Type) bool {
+        if (!lowering_rules.valueArgTransfersOwnershipFromParam(param, arg_ty, self.typeIsCopyValue(arg_ty))) return false;
+        // Same exemptions as consumeCallArgIfMoved: the emitters keep these
+        // sources live (Vec/GrowVec clone, preserved shallow copy, Copy enum).
+        if (lowering_rules.vecElementType(arg_ty) != null) return false;
+        if (lowering_rules.growVecElementType(arg_ty) != null) return false;
+        if (self.callArgShallowCopyPreserved(arg, param, arg_ty)) return false;
+        if (self.enumPayloadIsCopy(arg_ty)) return false;
+        return true;
+    }
+
+    fn macroBodyValueTransfer(
+        self: *TypeChecker,
+        body: []const *ast.Node,
+        name: []const u8,
+        arg_ty: *ast.Type,
+        visiting: *std.AutoHashMap(MacroConsumptionKey, void),
+        double: *bool,
+    ) TypeError!control_flow_rules.MacroParamConsumption {
+        var effect: control_flow_rules.MacroParamConsumption = .never;
+        for (body) |child| effect = transferSeq(double, effect, try self.macroNodeValueTransfer(child, name, arg_ty, visiting, double));
+        return effect;
+    }
+
+    fn macroNodeValueTransfer(
+        self: *TypeChecker,
+        node: *const ast.Node,
+        name: []const u8,
+        arg_ty: *ast.Type,
+        visiting: *std.AutoHashMap(MacroConsumptionKey, void),
+        double: *bool,
+    ) TypeError!control_flow_rules.MacroParamConsumption {
+        return switch (node.*) {
+            .call_expr => |call| blk: {
+                var effect: control_flow_rules.MacroParamConsumption = .never;
+                if (self.macros.get(call.func_name)) |nested| {
+                    const offset = userMacroOffset(nested, call.args.len) catch break :blk .never;
+                    for (call.args, offset..) |arg, index| {
+                        if (arg.* != .identifier or !std.mem.eql(u8, arg.identifier, name)) continue;
+                        effect = transferSeq(double, effect, try self.macroValueTransferRecursive(nested, index, arg_ty, visiting, double));
+                    }
+                } else if (self.funcs.get(call.func_name)) |func| {
+                    for (call.args, 0..) |arg, i| {
+                        if (arg.* != .identifier or !std.mem.eql(u8, arg.identifier, name)) continue;
+                        if (i >= func.params.len) continue;
+                        if (self.macroArgTakesOwnership(arg, func.params[i], arg_ty)) effect = transferSeq(double, effect, .always);
+                    }
+                }
+                for (call.args) |arg| effect = transferSeq(double, effect, try self.macroNodeValueTransfer(arg, name, arg_ty, visiting, double));
+                break :blk effect;
+            },
+            .expr_stmt => |expr| self.macroNodeValueTransfer(expr, name, arg_ty, visiting, double),
+            .assign_stmt => |assign| self.macroNodeValueTransfer(assign.value, name, arg_ty, visiting, double),
+            .let_stmt => |let| self.macroNodeValueTransfer(let.value, name, arg_ty, visiting, double),
+            .return_stmt => |ret| if (ret.value) |value| self.macroNodeValueTransfer(value, name, arg_ty, visiting, double) else .never,
+            .block_stmt => |block| self.macroBodyValueTransfer(block.body, name, arg_ty, visiting, double),
+            .unsafe_expr => |unsafe_expr| self.macroBodyValueTransfer(unsafe_expr.body, name, arg_ty, visiting, double),
+            .if_expr => |ife| blk: {
+                const cond = try self.macroNodeValueTransfer(ife.cond, name, arg_ty, visiting, double);
+                const then_effect = try self.macroBodyValueTransfer(ife.then_block, name, arg_ty, visiting, double);
+                const else_effect = if (ife.else_block) |else_block| try self.macroBodyValueTransfer(else_block, name, arg_ty, visiting, double) else .never;
+                break :blk transferSeq(double, cond, control_flow_rules.branchMacroParamConsumption(then_effect, else_effect));
+            },
+            .binary_expr => |binary| transferSeq(double, try self.macroNodeValueTransfer(binary.left, name, arg_ty, visiting, double), try self.macroNodeValueTransfer(binary.right, name, arg_ty, visiting, double)),
+            .cast_expr => |cast| self.macroNodeValueTransfer(cast.expr, name, arg_ty, visiting, double),
+            .await_expr => |await_expr| self.macroNodeValueTransfer(await_expr.expr, name, arg_ty, visiting, double),
+            .try_expr => |try_expr| self.macroNodeValueTransfer(try_expr.expr, name, arg_ty, visiting, double),
+            .for_stmt => |for_stmt| blk: {
+                const body_effect = try self.macroBodyValueTransfer(for_stmt.body, name, arg_ty, visiting, double);
+                break :blk if (body_effect == .never) .never else .conditional;
+            },
+            .while_stmt => |while_stmt| blk: {
+                const body_effect = try self.macroBodyValueTransfer(while_stmt.body, name, arg_ty, visiting, double);
+                break :blk if (body_effect == .never) .never else .conditional;
+            },
+            else => .never,
         };
     }
 
@@ -12971,6 +13126,7 @@ pub const TypeChecker = struct {
                         }
                         if (lowering_rules.isUnwrapCall(call)) {
                             if (call.args.len != 1) return TypeError.InvalidArgsCount;
+                            try self.consumeUnwrapReceiver(scope, call.args[0], inner_ty);
                             return inner_ty;
                         }
                         if (lowering_rules.isUnwrapOrCall(call)) {
@@ -13017,6 +13173,7 @@ pub const TypeChecker = struct {
                         }
                         if (lowering_rules.isUnwrapCall(call)) {
                             if (call.args.len != 1) return TypeError.InvalidArgsCount;
+                            try self.consumeUnwrapReceiver(scope, call.args[0], ok_ty);
                             return ok_ty;
                         }
                         if (lowering_rules.isUnwrapOrCall(call)) {
@@ -14011,6 +14168,23 @@ pub const TypeChecker = struct {
                     const effects = try self.allocator.alloc(control_flow_rules.MacroParamConsumption, call.args.len);
                     defer self.allocator.free(effects);
                     for (effects, param_offset..) |*effect, index| effect.* = try self.macroParamConsumption(mac, index);
+                    // G2 / P0-B: a bare macro parameter handed by value to
+                    // an ownership-taking function parameter inside the
+                    // body moves the caller's binding exactly like `^v`.
+                    // Judge it with the caller's actual argument type, the
+                    // same rule a plain call argument uses.
+                    for (call.args, effects, param_offset..) |arg, *effect, index| {
+                        if (arg.* != .identifier) continue;
+                        const sym = scope.lookup(arg.identifier) orelse continue;
+                        if (sym.is_const) continue;
+                        var double = false;
+                        const transfer = try self.macroParamValueTransfer(mac, index, sym.ty, &double);
+                        if (double or (transfer != .never and effect.* != .never)) {
+                            self.setError("UseAfterMove: macro {s} moves parameter {s} (argument `{s}`) by value more than once", .{ call.func_name, mac.params[index], arg.identifier });
+                            return TypeError.UseAfterMove;
+                        }
+                        effect.* = control_flow_rules.sequenceMacroParamConsumption(effect.*, transfer);
+                    }
                     const move_start = self.pending_field_moves.items.len;
                     errdefer self.pending_field_moves.shrinkRetainingCapacity(move_start);
                     try self.checkCallArgPlaceOverlaps(null, call.args, scope, call.func_name, null, 0, effects);

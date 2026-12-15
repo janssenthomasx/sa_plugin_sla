@@ -1,0 +1,20 @@
+// expect: UseAfterMove
+// G2 (P0-A/B): a macro that hands its parameter to a by-value owner moves the caller binding; a second macro call takes it twice
+@import "sa_std/vec.sa"
+@import "sa_std/string.sa"
+@import "sa_std/io/print.sai"
+fn sink(s: String) -> u64 {
+    return len(s);
+}
+macro sink_into(v: String, out: u64) {
+    out = sink(v);
+}
+fn main() -> i32 {
+    let s = format("seed");
+    let a: u64 = 0;
+    let b: u64 = 0;
+    sink_into(s, a);
+    sink_into(s, b);
+    println("{}", a + b);
+    return 0;
+}

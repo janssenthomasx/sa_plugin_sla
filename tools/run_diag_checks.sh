@@ -74,6 +74,15 @@ judge_ok() { # name command...  (positive control: must exit 0)
     fi
 }
 
+# G2 family (P0-A/B move accounting, 2026-12-16): the same owned value
+# taken twice through a macro by-value parameter, Option/Result unwrap,
+# or a const String moved into an owner must be refused at check.
+for g2 in macro_by_value_twice macro_then_plain macro_pair_in_body option_unwrap_twice result_unwrap_twice unwrap_then_match const_string_by_value; do
+    judge "g2_$g2" "UseAfterMove" "$SA" sla check "tests/test_error_g2_$g2.sla"
+done
+judge_ok g2_single_take_controls "$SA" sla check tests/test_unit_g2_single_take.sla
+judge_ok g2_single_take_run "$SA" sla test tests/test_unit_g2_single_take.sla
+
 # DIAG-LEAK family: produced by `sla check`, previously judged by no
 # suite path. (Also asserted in-process in src/plugin_tests.zig J-1.)
 judge MacroParamUnused-unused-param "MacroParamUnused" \

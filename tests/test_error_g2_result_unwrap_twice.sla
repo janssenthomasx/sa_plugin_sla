@@ -1,0 +1,18 @@
+// expect: UseAfterMove
+// G2 (P0-A/B): r.unwrap() moves the owned Ok payload; a second unwrap frees it again (run: free(): invalid pointer)
+@import "sa_std/vec.sa"
+@import "sa_std/string.sa"
+@import "sa_std/io/print.sai"
+fn sink(s: String) -> u64 {
+    return len(s);
+}
+fn mk() -> Result<String, i32> {
+    return Ok(format("seed"));
+}
+fn main() -> i32 {
+    let r = mk();
+    let a = sink(r.unwrap());
+    let b = sink(r.unwrap());
+    println("{}", a + b);
+    return 0;
+}

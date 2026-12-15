@@ -1,0 +1,19 @@
+// expect: UseAfterMove
+// G2 (P0-A): unwrap moves the payload; the Option binding is not usable afterwards
+@import "sa_std/vec.sa"
+@import "sa_std/string.sa"
+@import "sa_std/io/print.sai"
+fn sink(s: String) -> u64 {
+    return len(s);
+}
+fn main() -> i32 {
+    let o: Option<String> = Some(format("seed"));
+    let a = sink(o.unwrap());
+    let b: u64 = 0;
+    match o {
+        Some(s) => { b = sink(s); },
+        None => {},
+    };
+    println("{}", a + b);
+    return 0;
+}

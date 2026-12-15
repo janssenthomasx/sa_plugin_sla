@@ -1,0 +1,15 @@
+// expect: UseAfterMove
+// G2 (P0-A/B): o.unwrap() moves the owned payload out of o; a second unwrap re-reads it (run: empty output)
+@import "sa_std/vec.sa"
+@import "sa_std/string.sa"
+@import "sa_std/io/print.sai"
+fn sink(s: String) -> u64 {
+    return len(s);
+}
+fn main() -> i32 {
+    let o: Option<String> = Some(format("seed"));
+    let a = sink(o.unwrap());
+    let b = sink(o.unwrap());
+    println("{}", a + b);
+    return 0;
+}

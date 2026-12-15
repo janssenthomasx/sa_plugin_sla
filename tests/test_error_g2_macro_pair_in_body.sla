@@ -1,0 +1,18 @@
+// expect: UseAfterMove
+// G2 (P0-B): one macro body hands the same parameter to two by-value owners
+@import "sa_std/vec.sa"
+@import "sa_std/string.sa"
+@import "sa_std/io/print.sai"
+fn sink(s: String) -> u64 {
+    return len(s);
+}
+macro sink_twice(v: String, out: u64) {
+    out = sink(v) + sink(v);
+}
+fn main() -> i32 {
+    let s = format("seed");
+    let a: u64 = 0;
+    sink_twice(s, a);
+    println("{}", a);
+    return 0;
+}

@@ -1,0 +1,15 @@
+// expect: UseAfterMove
+// G2 (P0-A/B): a const String is never owned; moving it into an owning parameter (once or twice) is refused at check, not at build (StackEscape)
+@import "sa_std/vec.sa"
+@import "sa_std/string.sa"
+@import "sa_std/io/print.sai"
+fn sink(s: String) -> u64 {
+    return len(s);
+}
+const NAME: String = "abc";
+fn main() -> i32 {
+    let a = sink(NAME);
+    let b = sink(NAME);
+    println("{}", a + b);
+    return 0;
+}

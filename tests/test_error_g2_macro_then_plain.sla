@@ -1,0 +1,19 @@
+// expect: UseAfterMove
+// G2 (P0-B): macro moves s by value, then a plain call moves it again
+@import "sa_std/vec.sa"
+@import "sa_std/string.sa"
+@import "sa_std/io/print.sai"
+fn sink(s: String) -> u64 {
+    return len(s);
+}
+macro sink_into(v: String, out: u64) {
+    out = sink(v);
+}
+fn main() -> i32 {
+    let s = format("seed");
+    let a: u64 = 0;
+    sink_into(s, a);
+    let b = sink(s);
+    println("{}", a + b);
+    return 0;
+}

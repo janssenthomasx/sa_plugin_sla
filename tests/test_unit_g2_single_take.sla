@@ -1,0 +1,62 @@
+// G2 (P0-A/B) controls: every legal single take keeps its value and output.
+@import "sa_std/vec.sa"
+@import "sa_std/string.sa"
+@import "sa_std/io/print.sai"
+fn sink(s: String) -> u64 {
+    return len(s);
+}
+fn peek(s: &String) -> u64 {
+    return len(s);
+}
+const NAME: String = "abc";
+macro sink_into(v: String, out: u64) {
+    out = sink(v);
+}
+macro peek_into(v: String, out: u64) {
+    out = len(v);
+}
+@test "macro by-value single take"() {
+    let s = format("seed");
+    let a: u64 = 0;
+    sink_into(s, a);
+    if a != 4 { panic(1); };
+}
+@test "macro read-only use twice keeps the binding"() {
+    let s = format("seed");
+    let a: u64 = 0;
+    let b: u64 = 0;
+    peek_into(s, a);
+    peek_into(s, b);
+    if a + b != 8 { panic(2); };
+    if sink(s) != 4 { panic(3); };
+}
+@test "option unwrap single take"() {
+    let o: Option<String> = Some(format("seed"));
+    let a = sink(o.unwrap());
+    if a != 4 { panic(4); };
+}
+@test "result unwrap single take"() {
+    let r: Result<String, i32> = Ok(format("seeds"));
+    let a = sink(r.unwrap());
+    if a != 5 { panic(5); };
+}
+@test "copy payload unwrap twice"() {
+    let o: Option<i64> = Some(7);
+    let a = o.unwrap();
+    let b = o.unwrap();
+    if a + b != 14 { panic(6); };
+}
+@test "const String borrowed twice"() {
+    let a = peek(&NAME);
+    let b = peek(&NAME);
+    if a + b != 6 { panic(7); };
+}
+@test "match binding passed by value once"() {
+    let o: Option<String> = Some(format("seed"));
+    let a: u64 = 0;
+    match o {
+        Some(s) => { a = sink(s); },
+        None => {},
+    };
+    if a != 4 { panic(8); };
+}
