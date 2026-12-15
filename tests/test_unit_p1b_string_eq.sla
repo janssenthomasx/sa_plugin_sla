@@ -1,0 +1,32 @@
+@import "sa_std/vec.sa"
+@import "sa_std/string.sa"
+
+// P1-B (stage2 hark 2026-12-15): `String == / !=` compared the two header
+// pointers, so equal text in two distinct Strings was "not equal".
+// Values below are the semantic truth.
+
+@test "p1b equal text in two Strings is equal"() {
+    let a: String = "abc";
+    let b: String = "abc";
+    if a != b { panic(7701); };
+    if !(a == b) { panic(7702); };
+}
+
+@test "p1b different text in two Strings is not equal"() {
+    let a: String = "abc";
+    let b: String = "abd";
+    if a == b { panic(7711); };
+    let c: String = "ab";
+    if a == c { panic(7712); };
+}
+
+@test "p1b a String equals itself"() {
+    let a: String = "xyz";
+    if a != a { panic(7721); };
+}
+
+@test "p1b empty Strings are equal"() {
+    let a: String = "";
+    let b: String = "";
+    if a != b { panic(7731); };
+}

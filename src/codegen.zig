@@ -7544,6 +7544,39 @@ pub const Codegen = struct {
         return result;
     }
 
+    /// P1-B (stage2 hark 2026-12-15): `String ==` / `String !=` between two
+    /// owned String values lowered to a bare `eq`/`ne` of the two header
+    /// registers, i.e. pointer identity (two equal-text Strings compared
+    /// "not equal"). Compare content: view both as str and use STR_EQ, the
+    /// same shape as the `str_eq` call and the Vec<String> element rule.
+    fn genStringEqualityExpr(
+        self: *Codegen,
+        bin: *const ast.BinaryExpr,
+        left_ty: *const ast.Type,
+        right_ty: *const ast.Type,
+        hoisted_allocs: *const std.array_list.Managed([]const u8),
+    ) CodegenError!?[]const u8 {
+        if (!(bin.op == .eq or bin.op == .ne)) return null;
+        if (!isOwnedStringType(left_ty) or !isOwnedStringType(right_ty)) return null;
+        const left = try self.genExpr(bin.left, hoisted_allocs);
+        const right = try self.genExpr(bin.right, hoisted_allocs);
+        const left_arg = try self.materializeStrEqSliceFromReg(left, bin.left, left_ty);
+        const right_arg = try self.materializeStrEqSliceFromReg(right, bin.right, right_ty);
+        const eq_reg = try self.newTmp();
+        self.outPrint("    EXPAND STR_EQ {s}, {s}, {s}\n", .{ eq_reg, left_arg.reg, right_arg.reg }) catch return CodegenError.CodegenError;
+        if (left_arg.needs_release) try self.emitRelease(left_arg.reg);
+        if (right_arg.needs_release) try self.emitRelease(right_arg.reg);
+        if (callArgNeedsRelease(bin.left)) try self.emitRelease(left);
+        if (callArgNeedsRelease(bin.right)) try self.emitRelease(right);
+        if (bin.op == .ne) {
+            const ne_reg = try self.newTmp();
+            self.outPrint("    {s} = ne {s}, 1\n", .{ ne_reg, eq_reg }) catch return CodegenError.CodegenError;
+            try self.emitRelease(eq_reg);
+            return ne_reg;
+        }
+        return eq_reg;
+    }
+
     /// DEF-PLUGIN-VEC-EQ-HEADER-ONLY (cxliv): `Vec ==` used to lower to a
     /// bare `eq` on the two Vec record words, i.e. pointer identity of the
     /// headers (same-content distinct Vecs and two empty Vecs both compared
@@ -23341,6 +23374,10 @@ pub const Codegen = struct {
                 acc = reg;
                 break;
             }
+            if (try self.genStringEqualityExpr(cbin, lty, rty, hoisted_allocs)) |reg| {
+                acc = reg;
+                break;
+            }
             if (try self.genVecEqualityExpr(cbin, lty, rty, hoisted_allocs)) |reg| {
                 acc = reg;
                 break;
@@ -23652,6 +23689,7 @@ pub const Codegen = struct {
                     return reg;
                 }
                 if (try self.genSpaceshipExpr(&bin, left_ty, right_ty, hoisted_allocs)) |reg| return reg;
+                if (try self.genStringEqualityExpr(&bin, left_ty, right_ty, hoisted_allocs)) |reg| return reg;
                 if (try self.genVecEqualityExpr(&bin, left_ty, right_ty, hoisted_allocs)) |reg| return reg;
                 if (try self.genStructEqualityExpr(&bin, left_ty, right_ty, hoisted_allocs)) |reg| return reg;
                 if (try self.genStructOrdExpr(&bin, left_ty, right_ty, hoisted_allocs)) |reg| return reg;
