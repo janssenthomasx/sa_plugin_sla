@@ -290,6 +290,12 @@ pub const Codegen = struct {
     repeated_let_bindings: std.StringHashMap(void),
     global_const_bindings: std.StringHashMap(void),
     global_scalar_consts: std.StringHashMap(*const ast.Node),
+    /// P1-B: top-level `const NAME: String = "...";`. The declaration is
+    /// emitted as raw utf8 bytes (`@const NAME = utf8:"..."`), but every
+    /// String use site reads a Vec header (ptr/cap/len) from the value it
+    /// is given. A use therefore materializes a borrowed stack header over
+    /// the constant bytes instead of handing out the bare symbol.
+    global_string_buf_consts: std.StringHashMap([]const u8),
     hashmap_key_slots: std.StringHashMap([]const u8),
     /// P1: held iterator-chain bindings (`let c = v.iter().rev();`).
     /// A chain let is a non-owning view of its source collection: it
@@ -485,6 +491,7 @@ pub const Codegen = struct {
             .repeated_let_bindings = std.StringHashMap(void).init(allocator),
             .global_const_bindings = std.StringHashMap(void).init(allocator),
             .global_scalar_consts = std.StringHashMap(*const ast.Node).init(allocator),
+            .global_string_buf_consts = std.StringHashMap([]const u8).init(allocator),
             .hashmap_key_slots = std.StringHashMap([]const u8).init(allocator),
             .iter_chain_bindings = std.StringHashMap(IterChainPlan).init(allocator),
             .iter_chain_stages = std.array_list.Managed(IterStage).init(allocator),
@@ -574,6 +581,7 @@ pub const Codegen = struct {
         self.repeated_let_bindings.deinit();
         self.global_const_bindings.deinit();
         self.global_scalar_consts.deinit();
+        self.global_string_buf_consts.deinit();
         var key_slot_iter = self.hashmap_key_slots.valueIterator();
         while (key_slot_iter.next()) |slot| {
             self.allocator.free(slot.*);
@@ -6278,6 +6286,31 @@ pub const Codegen = struct {
         return folded;
     }
 
+    /// P1-B: a read of a top-level `const NAME: String` yields a String
+    /// value whose header lives on the stack and points at the constant
+    /// bytes. cap = 0 marks it as not owning a heap buffer; the header is a
+    /// stack slot like a string literal's slice, so the header itself is
+    /// never released (only the ptr/len temporaries are retired).
+    fn genGlobalStringBufConst(self: *Codegen, name: []const u8, value: []const u8) CodegenError![]const u8 {
+        const len_reg = try self.newTmp();
+        try self.emitIntConst(len_reg, @as(i64, @intCast(escapedStringByteLen(value))));
+        const slice_reg = try self.newTmp();
+        self.stack_alloc_bindings.put(slice_reg, {}) catch return CodegenError.OutOfMemory;
+        self.outPrint("    {s} = stack_alloc Slice_SIZE\n", .{slice_reg}) catch return CodegenError.CodegenError;
+        self.outPrint("    EXPAND SLICE_NEW {s}, &{s}, {s}\n", .{ slice_reg, name, len_reg }) catch return CodegenError.CodegenError;
+        const ptr_reg = try self.newTmp();
+        self.outPrint("    EXPAND SLICE_GET_PTR {s}, {s}\n", .{ ptr_reg, slice_reg }) catch return CodegenError.CodegenError;
+        const reg = try self.newTmp();
+        self.stack_alloc_bindings.put(reg, {}) catch return CodegenError.OutOfMemory;
+        self.outPrint("    {s} = stack_alloc Vec_SIZE\n", .{reg}) catch return CodegenError.CodegenError;
+        self.outPrint("    store {s}+Vec_ptr, {s}\n", .{ reg, ptr_reg }) catch return CodegenError.CodegenError;
+        self.outPrint("    store {s}+Vec_cap, 0 as u64\n", .{reg}) catch return CodegenError.CodegenError;
+        self.outPrint("    store {s}+Vec_len, {s} as u64\n", .{ reg, len_reg }) catch return CodegenError.CodegenError;
+        try self.emitRelease(ptr_reg);
+        try self.emitRelease(len_reg);
+        return reg;
+    }
+
     fn emitTopLevelConstDecl(self: *Codegen, c: *const ast.ConstStmt) CodegenError!void {
         switch (c.value.*) {
             .literal => |lit| switch (lit) {
@@ -11792,6 +11825,7 @@ pub const Codegen = struct {
         if (program.* != .program) return CodegenError.CodegenError;
         self.global_const_bindings.clearRetainingCapacity();
         self.global_scalar_consts.clearRetainingCapacity();
+        self.global_string_buf_consts.clearRetainingCapacity();
         self.use_plain_time_sleep_ms_abi = programSupportsPlainTimeSleepMsAbi(program);
         try self.collectThreadSpawnHelpers(program);
 
@@ -11930,7 +11964,14 @@ pub const Codegen = struct {
                 if (decl.const_stmt.value.* == .literal) {
                     switch (decl.const_stmt.value.literal) {
                         .int_val, .float_val, .bool_val => self.global_scalar_consts.put(decl.const_stmt.name, decl.const_stmt.value) catch return CodegenError.OutOfMemory,
-                        .string_val => {},
+                        .string_val => |value| {
+                            const const_ty = decl.const_stmt.ty orelse self.tc.expr_types.get(decl.const_stmt.value);
+                            if (const_ty) |ty| {
+                                if (isOwnedStringType(ty)) {
+                                    self.global_string_buf_consts.put(decl.const_stmt.name, value) catch return CodegenError.OutOfMemory;
+                                }
+                            }
+                        },
                     }
                 }
             }
@@ -23530,6 +23571,9 @@ pub const Codegen = struct {
                     if (literal_node.* != .literal) return CodegenError.CodegenError;
                     return try self.genLiteralValue(literal_node.literal);
                 }
+                if (self.global_string_buf_consts.get(name)) |value| {
+                    return try self.genGlobalStringBufConst(name, value);
+                }
                 if (self.global_const_bindings.contains(name)) return name;
                 if (self.bindingStorageAddress(name)) |address| {
                     const expr_ty = self.resolvedTypeForExpr(expr) orelse return CodegenError.CodegenError;
@@ -23689,6 +23733,16 @@ pub const Codegen = struct {
                     .identifier => {
                         if (lowering_rules.borrowedIdentifierName(expr)) |borrowed_name| {
                             const resolved_name = self.resolveBindingName(borrowed_name);
+                            // P1-B: `&NAME` of a top-level `const NAME: String`
+                            // borrows the materialized header, never the raw bytes.
+                            if (std.mem.eql(u8, resolved_name, borrowed_name)) {
+                                if (self.global_string_buf_consts.get(borrowed_name)) |value| {
+                                    const header = try self.genGlobalStringBufConst(borrowed_name, value);
+                                    const addr = try self.newTmp();
+                                    self.outPrint("    {s} = ptr_add {s}, 0\n", .{ addr, header }) catch return CodegenError.CodegenError;
+                                    return addr;
+                                }
+                            }
                             if (self.assigned_value_slots.contains(resolved_name)) {
                                 const addr = try self.newTmp();
                                 self.outPrint("    {s} = load {s}+0 as ptr\n", .{ addr, resolved_name }) catch return CodegenError.CodegenError;

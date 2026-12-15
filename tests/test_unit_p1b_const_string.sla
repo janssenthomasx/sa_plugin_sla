@@ -1,0 +1,31 @@
+@import "sa_std/vec.sa"
+@import "sa_std/string.sa"
+
+// P1-B (stage2 hark 2026-12-15): a top-level `const NAME: String = "..."`
+// printed empty and had len 0. The declaration is emitted as raw utf8
+// bytes, but String use sites read a Vec header from it. Values below are
+// the semantic truth.
+
+const NAME: String = "abc";
+const EMPTY: String = "";
+const WIDE: String = "hello, world";
+
+fn name_len(s: &String) -> i64 {
+    return len(s);
+}
+
+@test "p1b const String has its literal length"() {
+    if len(NAME) != 3 { panic(7601); };
+    if len(WIDE) != 12 { panic(7602); };
+    if len(EMPTY) != 0 { panic(7603); };
+}
+
+@test "p1b const String borrowed into a function"() {
+    if name_len(&NAME) != 3 { panic(7621); };
+}
+
+@test "p1b const String read twice in one function"() {
+    let a = len(NAME);
+    let b = len(NAME);
+    if a + b != 6 { panic(7631); };
+}
