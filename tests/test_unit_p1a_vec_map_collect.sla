@@ -1,0 +1,47 @@
+@import "sa_std/vec.sa"
+
+// P1-A (stage2 hark 2026-12-15): `v.iter().map(f).collect<Vec<T>>()`
+// passed `sla check` but build failed with CodegenError (the collect arm
+// never dispatched a map-over-Vec source). Check-pass/build-fail is a
+// defect, not a surface gap. Values below are the semantic truth.
+
+@test "p1a map collect keeps every mapped element"() {
+    let v: Vec<i32> = Vec::new();
+    v.push(1);
+    v.push(3);
+    v.push(2);
+    let w: Vec<i32> = v.iter().map(|x| x * 2).collect<Vec<i32>>();
+    if w.len() != 3 { panic(7501); };
+    if w[0] != 2 { panic(7502); };
+    if w[1] != 6 { panic(7503); };
+    if w[2] != 4 { panic(7504); };
+    if v.len() != 3 { panic(7505); };
+    if v[1] != 3 { panic(7506); };
+}
+
+@test "p1a find after map collect"() {
+    let v: Vec<i32> = Vec::new();
+    v.push(1);
+    v.push(2);
+    v.push(3);
+    let w: Vec<i32> = v.iter().map(|x| x + 0).collect<Vec<i32>>();
+    let f = w.iter().find(|x| x == 3);
+    if f.is_none() { panic(7511); };
+    if f.unwrap() != 3 { panic(7512); };
+}
+
+@test "p1a max after map collect"() {
+    let v: Vec<i32> = Vec::new();
+    v.push(1);
+    v.push(3);
+    v.push(2);
+    let w: Vec<i32> = v.iter().map(|x| x + 0).collect<Vec<i32>>();
+    let m = w.iter().max();
+    if m.unwrap() != 3 { panic(7521); };
+}
+
+@test "p1a map collect of an empty Vec"() {
+    let v: Vec<i32> = Vec::new();
+    let w: Vec<i32> = v.iter().map(|x| x + 1).collect<Vec<i32>>();
+    if w.len() != 0 { panic(7531); };
+}

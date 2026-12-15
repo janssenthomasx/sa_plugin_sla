@@ -25445,6 +25445,27 @@ pub const Codegen = struct {
                     }
                 }
 
+                if (std.mem.eql(u8, call.func_name, "collect") and call.args.len == 1 and call.generics.len == 1 and
+                    call.generics[0].* == .user_defined and std.mem.eql(u8, call.generics[0].user_defined.name, "Vec") and
+                    call.args[0].* == .call_expr)
+                {
+                    // P1-A: `src.iter().map(f).collect<Vec<T>>()` passed
+                    // check (the checker proves T is map's element type)
+                    // but fell through to the FB-005 refusal at build.
+                    // The Vec-source map arm above already builds a fresh
+                    // Vec of the mapped values; collecting it is that Vec.
+                    const inner = &call.args[0].call_expr;
+                    if (std.mem.eql(u8, inner.func_name, "map") and inner.args.len == 2 and inner.args[0].* == .call_expr and inner.args[1].* == .closure_literal) {
+                        const iter_call = &inner.args[0].call_expr;
+                        if (lowering_rules.isIterOrIntoIterCall(iter_call.*) and iter_call.args.len == 1) {
+                            const source_ty = self.tc.expr_types.get(iter_call.args[0]) orelse return CodegenError.CodegenError;
+                            if (vecElementType(source_ty) != null) {
+                                return try self.genVecIterMapCollect(iter_call.args[0], &inner.args[1].closure_literal, hoisted_allocs);
+                            }
+                        }
+                    }
+                }
+
                 if (std.mem.eql(u8, call.func_name, "collect") and call.args.len == 1 and call.generics.len == 1) {
                     // P1: collect<Vec<T>> over any iterator chain
                     // (staged or held included) builds a fresh Vec.
