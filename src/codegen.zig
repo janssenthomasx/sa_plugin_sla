@@ -18914,8 +18914,18 @@ pub const Codegen = struct {
                     // TASK-106 N2: a `let x = f()` whose declared type is
                     // an eligible 2-3 scalar tuple / small struct also
                     // takes the caller-stack-slot (sret) call path.
+                    //
+                    // A binding that is later reassigned keeps the heap
+                    // path: a whole-value assignment rebinds it to a fresh
+                    // `alloc`, so on a path that skips the assignment the
+                    // register would still hold the caller-frame sret slot
+                    // and the release after the join would free a stack
+                    // address (reg2_net_sys ni_parse_entry: `broadcast`
+                    // assigned only inside a match arm -> SIGABRT "double
+                    // free or corruption").
                     const prev_sret_call = self.sret_call_site;
-                    self.sret_call_site = let.value.* == .call_expr and self.isSretReturnType(let_ty);
+                    self.sret_call_site = let.value.* == .call_expr and self.isSretReturnType(let_ty) and
+                        !self.assigned_bindings.contains(let.name);
                     defer self.sret_call_site = prev_sret_call;
                     const raw_val_reg = try self.genExpr(let.value, hoisted_allocs);
                     if (self.async_pending_return_emitted) return;

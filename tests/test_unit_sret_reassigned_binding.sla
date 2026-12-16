@@ -1,0 +1,59 @@
+@import "sa_std/net_info.sla"
+@import "sa_std/string.sa"
+@import "sa_std/ptr.sa"
+
+// R8: a `let` bound from an sret-eligible call (IpAddr) and reassigned
+// on only one path. The sret slot lives in the caller frame; the
+// reassignment rebinds the register to a heap copy, so on the path that
+// skips it the release after the join freed the stack slot
+// (SIGSEGV / SIGABRT "double free or corruption"). Found through
+// test_unit_reg2_net_sys ni_parse_entry (broadcast absent on lo / IPv6).
+
+fn sret_reassigned(take: bool, early: bool) -> NetIfaceAddr {
+    let broadcast: IpAddr = ip_addr_from_ipv4(0);
+    let has_broadcast: bool = false;
+    if take {
+        match ip_addr_parse(format("10.0.0.255")) {
+            Some(b) => {
+                broadcast = b;
+                has_broadcast = true;
+            },
+            None => {
+                return net_iface_addr_empty();
+            },
+        };
+    };
+    if early {
+        return net_iface_addr_empty();
+    };
+    return NetIfaceAddr {
+        name: ni_vec_from_ptr(STR_PTR("lo"), 2),
+        addr: ip_addr_from_ipv4(0),
+        mask: ip_addr_from_ipv4(0),
+        prefix_len: 8,
+        broadcast: broadcast,
+        has_broadcast: has_broadcast,
+        scope_id: 0,
+    };
+}
+
+@test "sret reassigned binding: assignment taken"() {
+    let r: NetIfaceAddr = sret_reassigned(true, false);
+    if r.has_broadcast != true { panic(67001); };
+}
+
+@test "sret reassigned binding: assignment skipped"() {
+    let r: NetIfaceAddr = sret_reassigned(false, false);
+    if r.has_broadcast { panic(67002); };
+}
+
+@test "sret reassigned binding: early return after skipped assignment"() {
+    let r: NetIfaceAddr = sret_reassigned(false, true);
+    if r.has_broadcast { panic(67003); };
+}
+
+@test "sret binding never reassigned still works"() {
+    let a: IpAddr = ip_addr_from_ipv4(0);
+    let e: NetIfaceAddr = net_iface_addr_empty();
+    if e.has_broadcast { panic(67004); };
+}
