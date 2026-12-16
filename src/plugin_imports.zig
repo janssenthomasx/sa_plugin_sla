@@ -127,22 +127,46 @@ pub fn resolveSaStdImport(allocator: std.mem.Allocator, import_path: []const u8)
 }
 
 fn resolveSaStdImportFromBase(allocator: std.mem.Allocator, base_dir: []const u8, import_path: []const u8) !?ResolvedImport {
+    const sa_std_dir = sla_rt.getEnvOwned(allocator, "SA_STD_DIR");
+    defer if (sa_std_dir) |v| allocator.free(v);
+    const sci_root = sla_rt.getEnvOwned(allocator, "SCI_ROOT");
+    defer if (sci_root) |v| allocator.free(v);
+    return resolveSaStdImportConfigured(allocator, base_dir, import_path, sa_std_dir, sci_root);
+}
+
+/// Order: an explicit SA_STD_DIR; the project's own `sa_std` in an
+/// ancestor directory (a tree that vendors or *is* the std); an explicit
+/// SCI_ROOT; and only then the `sci/sa_std` sibling guess in an ancestor.
+/// The sibling guess used to come before SCI_ROOT, so an unrelated
+/// checkout named `sci` next to the project silently replaced the
+/// configured std (stage2: /workspace/work/sci/sa_std shadowed
+/// SCI_ROOT=/workspace/work/sci-stage2 for every spsla test).
+fn resolveSaStdImportConfigured(
+    allocator: std.mem.Allocator,
+    base_dir: []const u8,
+    import_path: []const u8,
+    sa_std_dir: ?[]const u8,
+    sci_root: ?[]const u8,
+) !?ResolvedImport {
     if (!isSaStdImport(import_path)) return null;
     if (std.mem.eql(u8, import_path, "sa_std")) return null;
 
     const rel_path = import_path["sa_std/".len..];
-    const ancestor_roots = [_][]const u8{ "sa_std", "sci/sa_std" };
-    if (try readImportFromAncestorRoots(allocator, base_dir, rel_path, import_path, &ancestor_roots)) |resolved| return resolved;
-
-    if (sla_rt.getEnvOwned(allocator, "SA_STD_DIR")) |env_root| {
+    if (sa_std_dir) |env_root| {
         if (try readImportFromRoot(allocator, env_root, rel_path, import_path)) |resolved| return resolved;
-    } else {}
+    }
 
-    if (sla_rt.getEnvOwned(allocator, "SCI_ROOT")) |sci_root| {
-        defer allocator.free(sci_root);
-        const sci_sa_std_root = try std.fs.path.join(allocator, &.{ sci_root, "sa_std" });
+    const own_roots = [_][]const u8{"sa_std"};
+    if (try readImportFromAncestorRoots(allocator, base_dir, rel_path, import_path, &own_roots)) |resolved| return resolved;
+
+    if (sci_root) |root| {
+        const sci_sa_std_root = try std.fs.path.join(allocator, &.{ root, "sa_std" });
+        defer allocator.free(sci_sa_std_root);
         if (try readImportFromRoot(allocator, sci_sa_std_root, rel_path, import_path)) |resolved| return resolved;
-    } else {}
+    }
+
+    const sibling_roots = [_][]const u8{"sci/sa_std"};
+    if (try readImportFromAncestorRoots(allocator, base_dir, rel_path, import_path, &sibling_roots)) |resolved| return resolved;
 
     if (host_paths.homeDirectory(allocator)) |home| {
         defer allocator.free(home);
@@ -452,4 +476,43 @@ test "resolve import by workspace package name" {
     try std.testing.expect(std.mem.endsWith(u8, resolved.path, "members/protocol/src/protocol.sla"));
     try std.testing.expectEqualStrings("scodex-protocol/src/protocol.sla", resolved.output_path);
     try std.testing.expect(std.mem.indexOf(u8, resolved.source, "protocol_ok") != null);
+}
+
+test "sa_std import: configured SCI_ROOT wins over an ancestor sci/sa_std sibling; own sa_std still wins" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "ws/sci/sa_std");
+    try tmp.dir.createDirPath(std.testing.io, "ws/proj/tests");
+    try tmp.dir.createDirPath(std.testing.io, "other/sa_std");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "ws/sci/sa_std/x.sla", .data = "stale\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "other/sa_std/x.sla", .data = "configured\n" });
+    const a = std.testing.allocator;
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(root);
+    const base = try std.fs.path.join(a, &.{ root, "ws", "proj", "tests" });
+    defer a.free(base);
+    const sci = try std.fs.path.join(a, &.{ root, "other" });
+    defer a.free(sci);
+
+    const got = (try resolveSaStdImportConfigured(a, base, "sa_std/x.sla", null, sci)).?;
+    defer a.free(got.path);
+    defer a.free(got.output_path);
+    defer a.free(got.source);
+    try std.testing.expectEqualStrings("configured\n", got.source);
+
+    // Without SCI_ROOT the sibling guess still resolves.
+    const guess = (try resolveSaStdImportConfigured(a, base, "sa_std/x.sla", null, null)).?;
+    defer a.free(guess.path);
+    defer a.free(guess.output_path);
+    defer a.free(guess.source);
+    try std.testing.expectEqualStrings("stale\n", guess.source);
+
+    // A project's own sa_std (vendored, or the sci tree itself) beats SCI_ROOT.
+    try tmp.dir.createDirPath(std.testing.io, "ws/proj/sa_std");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "ws/proj/sa_std/x.sla", .data = "own\n" });
+    const own = (try resolveSaStdImportConfigured(a, base, "sa_std/x.sla", null, sci)).?;
+    defer a.free(own.path);
+    defer a.free(own.output_path);
+    defer a.free(own.source);
+    try std.testing.expectEqualStrings("own\n", own.source);
 }
