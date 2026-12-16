@@ -83,6 +83,11 @@ done
 judge_ok g2_single_take_controls "$SA" sla check tests/test_unit_g2_single_take.sla
 judge_ok g2_single_take_run "$SA" sla test tests/test_unit_g2_single_take.sla
 
+# P0-E (2026-12-16): mem::forget on the halves of a destructured
+# mpsc::channel() must also reclaim the channel object register
+# (was MemoryLeak 1012 at the TEXT route).
+judge_ok p0e_mpsc_forget_alias "$SA" sla test tests/test_unit_p0e_mpsc_forget_alias.sla
+
 # DIAG-LEAK family: produced by `sla check`, previously judged by no
 # suite path. (Also asserted in-process in src/plugin_tests.zig J-1.)
 judge MacroParamUnused-unused-param "MacroParamUnused" \

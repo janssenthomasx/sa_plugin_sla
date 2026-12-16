@@ -1,0 +1,43 @@
+// P0-E: mem::forget on the halves of a destructured mpsc::channel().
+// The receiver binding is an alias of a dedicated channel object
+// register; forgetting the receiver must also reclaim that register,
+// or the verifier reports MemoryLeak 1012 (register still Active at
+// function exit). Fails before the codegen fix, passes after.
+@import "sa_std/async.sla"
+@import "sa_std/string.sa"
+
+fn forget_tx_then_rx() {
+    let (tx, rx) = mpsc::channel();
+    tx.send(41);
+    match rx.recv() {
+        Ok(x) => { if x != 41 { panic(9701); }; },
+        Err(e) => { panic(9702); },
+    };
+    mem::forget(tx);
+    mem::forget(rx);
+}
+
+fn forget_rx_then_tx() {
+    let (tx, rx) = mpsc::channel();
+    tx.send(7);
+    match rx.recv() {
+        Ok(x) => { if x != 7 { panic(9703); }; },
+        Err(e) => { panic(9704); },
+    };
+    mem::forget(rx);
+    mem::forget(tx);
+}
+
+fn forget_rx_only() {
+    let (tx, rx) = mpsc::channel();
+    tx.send(5);
+    match rx.recv() {
+        Ok(x) => { if x != 5 { panic(9705); }; },
+        Err(e) => { panic(9706); },
+    };
+    mem::forget(rx);
+}
+
+@test "p0e forget tx then rx"() { forget_tx_then_rx(); }
+@test "p0e forget rx then tx"() { forget_rx_then_tx(); }
+@test "p0e forget rx only"() { forget_rx_only(); }

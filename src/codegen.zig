@@ -4142,6 +4142,28 @@ pub const Codegen = struct {
         self.iter_chain_stages.clearRetainingCapacity();
     }
 
+    // P0-E: `mem::forget(rx)` on the receiver of a destructured
+    // `mpsc::channel()` forgets the alias register only. The channel
+    // object lives in a dedicated temp (see let_destructure_stmt) that
+    // the scope-exit path retires through the receiver alias; forget
+    // marks the receiver consumed, so that path never ran and the
+    // object register stayed Active at function exit (MemoryLeak
+    // 1012, register tmp_0). Forget the object register too: forget
+    // semantics (no MPSC_FREE), but the register is reclaimed.
+    fn forgetMpscReceiverChannel(self: *Codegen, value_reg: []const u8, arg: *const ast.Node) CodegenError!void {
+        var alias = value_reg;
+        if (self.mpsc_receiver_alias_channels.get(alias) == null) {
+            if (rootIdentifier(arg)) |name| alias = self.resolveBindingName(name);
+        }
+        const chan_reg = self.mpsc_receiver_alias_channels.get(alias) orelse return;
+        if (std.mem.eql(u8, chan_reg, alias)) return;
+        if (self.consumed_bindings.contains(chan_reg)) return;
+        self.outPrint("    EXPAND MEM_FORGET_U64 {s}\n", .{chan_reg}) catch return CodegenError.CodegenError;
+        self.outPrint("    !{s}\n", .{chan_reg}) catch return CodegenError.CodegenError;
+        self.consumed_bindings.put(chan_reg, {}) catch return CodegenError.OutOfMemory;
+        self.consumed_bindings.put(alias, {}) catch return CodegenError.OutOfMemory;
+    }
+
     fn rootIdentifier(expr: *const ast.Node) ?[]const u8 {
         return switch (expr.*) {
             .identifier => |name| name,
@@ -4493,6 +4515,7 @@ pub const Codegen = struct {
                 if (rootIdentifier(call.args[0])) |name| {
                     self.consumed_bindings.put(name, {}) catch return CodegenError.OutOfMemory;
                 }
+                try self.forgetMpscReceiverChannel(value_reg, call.args[0]);
                 return;
             }
             const method_key = try std.fmt.allocPrint(self.allocator, "{s}_{s}", .{ target, call.func_name });
@@ -24570,6 +24593,7 @@ pub const Codegen = struct {
                         if (rootIdentifier(call.args[0])) |name| {
                             self.consumed_bindings.put(name, {}) catch return CodegenError.OutOfMemory;
                         }
+                        try self.forgetMpscReceiverChannel(value_reg, call.args[0]);
                         return "return_ty_sentinel";
                     }
                     if (lowering_rules.isManuallyDropNewCall(call)) {
