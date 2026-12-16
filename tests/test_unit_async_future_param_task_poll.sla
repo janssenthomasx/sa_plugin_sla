@@ -1,0 +1,46 @@
+@import "sa_std/future.sa"
+@import "sa_std/core/task.sa"
+
+// An async fn's state machine crossing a `future<T>` parameter must keep
+// its own poll function. Before: the callee polled it as a ReadyFuture
+// (its stage word read as a ready flag), so task::poll never turned Ready.
+
+async fn two_step(x: i32) -> i32 {
+    let v = future::defer_ready(x).await;
+    let w = future::defer_ready(v + 1).await;
+    return w;
+}
+
+fn drive(f: future<i32>) -> i32 {
+    let task = task::new(f);
+    let polls: i32 = 0;
+    while polls < 100 {
+        if task::poll(task) == true {
+            return task::result(task);
+        };
+        polls = polls + 1;
+    }
+    panic(9701);
+}
+
+fn relay(f: future<i32>) -> i32 {
+    return drive(f);
+}
+
+@test "async state machine through a future parameter"() {
+    if drive(two_step(4)) != 5 {
+        panic(9702);
+    };
+}
+
+@test "async state machine through two future parameters"() {
+    if relay(two_step(7)) != 8 {
+        panic(9703);
+    };
+}
+
+@test "ready future through a future parameter"() {
+    if drive(future::ready(11)) != 11 {
+        panic(9704);
+    };
+}

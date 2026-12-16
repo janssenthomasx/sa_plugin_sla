@@ -11536,6 +11536,7 @@ pub const Codegen = struct {
             \\@const SLA_DEFER_READY_FUTURE_VT = vtable {{ poll = @sla_future_defer_ready_poll }}
             \\@const SLA_JOIN2_FUTURE_VT = vtable {{ poll = @sla_future_join2_poll }}
             \\@const SLA_SELECT2_FUTURE_VT = vtable {{ poll = @sla_future_select2_poll }}
+            \\@const SLA_DYN_FUTURE_VT = vtable {{ poll = @sla_future_dyn_poll }}
             \\
             \\@sla_future_ready_poll(&data_slot: ptr, &ctx_slot: ptr, &out_poll_slot: ptr):
             \\L_ENTRY:
@@ -11600,6 +11601,21 @@ pub const Codegen = struct {
             \\    !select2_poll_value
             \\    !select2_poll_tag
             \\    !select2_poll_tmp
+            \\    !data_slot
+            \\    !ctx_slot
+            \\    !out_poll_slot
+            \\    return
+            \\
+            \\@sla_future_dyn_poll(&data_slot: ptr, &ctx_slot: ptr, &out_poll_slot: ptr):
+            \\L_ENTRY:
+            \\    EXPAND FUTURE_POLL dyn_poll_tmp, data_slot, ctx_slot
+            \\    dyn_poll_tag = load dyn_poll_tmp+Poll_tag as u64
+            \\    dyn_poll_value = load dyn_poll_tmp+Poll_value as u64
+            \\    store out_poll_slot+Poll_tag, dyn_poll_tag as u64
+            \\    store out_poll_slot+Poll_value, dyn_poll_value as u64
+            \\    !dyn_poll_value
+            \\    !dyn_poll_tag
+            \\    !dyn_poll_tmp
             \\    !data_slot
             \\    !ctx_slot
             \\    !out_poll_slot
@@ -12448,6 +12464,13 @@ pub const Codegen = struct {
         }
         if (lowering_rules.planAsyncSingleAwaitContinuation(f)) |plan| {
             return try self.genAsyncSingleAwaitFuncDeclNamed(name, f, plan);
+        }
+        // spsla R12: a `future<T>` parameter of a plain function arrives as a
+        // self-describing future object (call sites box a state whose
+        // vtable they know, see genPlannedFutureArg), so it is polled
+        // through SLA_DYN_FUTURE_VT, never read as a ReadyFuture.
+        for (f.params) |p| {
+            if (p.ty.* == .future) try self.future_state_vtables.put(p.name, "SLA_DYN_FUTURE_VT");
         }
 
         // Emit function signature
@@ -13550,6 +13573,27 @@ pub const Codegen = struct {
             try self.emitForgetMovedValue(state_reg);
         }
         return future_obj;
+    }
+
+    /// spsla R12: a call argument for a plain function's `future<T>`
+    /// parameter, when it is a temporary state (not a named binding) whose
+    /// vtable this function knows and which is not already a
+    /// self-describing future object: box it (FUTURE_NEW state, vtable) and
+    /// return the moved object operand. Named bindings and unknown states
+    /// keep the ordinary argument lowering (null).
+    fn genBoxedFutureArg(self: *Codegen, arg: *ast.Node, hoisted_allocs: *const std.array_list.Managed([]const u8)) CodegenError!?[]const u8 {
+        if (arg.* != .call_expr) return null;
+        const state_reg = try self.genExpr(arg, hoisted_allocs);
+        const known = self.future_state_vtables.get(state_reg);
+        if (known) |vt| {
+            if (std.mem.eql(u8, vt, "SLA_DYN_FUTURE_VT")) {
+                return std.fmt.allocPrint(self.allocator, "^{s}", .{state_reg}) catch return CodegenError.OutOfMemory;
+            }
+            const future_obj = try self.genFutureObjectForState(state_reg);
+            try self.future_state_vtables.put(future_obj, "SLA_DYN_FUTURE_VT");
+            return std.fmt.allocPrint(self.allocator, "^{s}", .{future_obj}) catch return CodegenError.OutOfMemory;
+        }
+        return std.fmt.allocPrint(self.allocator, "^{s}", .{state_reg}) catch return CodegenError.OutOfMemory;
     }
 
     fn genJoin2Future(self: *Codegen, left_state: []const u8, right_state: []const u8) CodegenError![]const u8 {
@@ -27328,6 +27372,17 @@ pub const Codegen = struct {
                                 continue;
                             }
                             if (i < func.params.len) {
+                                // spsla R12: a plain function's `future<T>`
+                                // parameter takes a self-describing future
+                                // object (it polls it via SLA_DYN_FUTURE_VT).
+                                // Box a state whose vtable is known here and
+                                // is not already such an object.
+                                if (func.params[i].ty.* == .future and !func.is_async and !func.is_extern and !func.is_decl_only) {
+                                    if (try self.genBoxedFutureArg(arg, hoisted_allocs)) |boxed| {
+                                        arg_regs.append(boxed) catch return CodegenError.OutOfMemory;
+                                        continue;
+                                    }
+                                }
                                 const lowered_arg = try self.genPlannedCallArg(arg, hoisted_allocs, .{
                                     .param = func.params[i],
                                     .arg_index = i,
@@ -27397,24 +27452,42 @@ pub const Codegen = struct {
                         if (func.ret_ty.* == .tuple) {
                             self.heap_tuple_call_results.put(reg, {}) catch return CodegenError.OutOfMemory;
                         }
-                        if (lowering_rules.planAsyncJoin2AwaitContinuation(func) != null) {
-                            try self.future_state_vtables.put(reg, try self.asyncJoin2AwaitVTableName(call.func_name));
-                            try self.recordFutureReadiness(reg, .unknown);
-                        } else if (lowering_rules.planAsyncTwoAwaitContinuation(func) != null) {
-                            try self.future_state_vtables.put(reg, try self.asyncTwoAwaitVTableName(call.func_name));
-                            try self.recordFutureReadiness(reg, .unknown);
-                        } else if (lowering_rules.planAsyncLinearAwaitContinuation(func) != null) {
-                            try self.future_state_vtables.put(reg, try self.asyncLinearAwaitVTableName(call.func_name));
-                            try self.recordFutureReadiness(reg, .unknown);
-                        } else if (lowering_rules.planAsyncGeneralAwaitContinuation(func) != null) {
-                            try self.future_state_vtables.put(reg, try self.asyncGeneralAwaitVTableName(call.func_name));
-                            try self.recordFutureReadiness(reg, .unknown);
-                        } else if (lowering_rules.planAsyncLoopAwaitContinuation(func) != null) {
-                            try self.future_state_vtables.put(reg, try self.asyncLoopAwaitVTableName(call.func_name));
-                            try self.recordFutureReadiness(reg, .unknown);
-                        } else if (lowering_rules.planAsyncSingleAwaitContinuation(func) != null) {
-                            try self.future_state_vtables.put(reg, try self.asyncSingleAwaitVTableName(call.func_name));
-                            try self.recordFutureReadiness(reg, .unknown);
+                        // spsla R12 (thread_pool task::poll never Ready): an
+                        // async fn returns its bare state machine; its poll
+                        // vtable lived only in this function's static
+                        // `future_state_vtables`. Once the state crossed a
+                        // function boundary (a `future<T>` parameter, a
+                        // thread closure capture) the vtable was lost and
+                        // every consumer fell back to SLA_READY_FUTURE_VT,
+                        // which reads the stage word as a ready flag: the
+                        // future never turned Ready (panic 9600). Box the
+                        // state with its vtable here, where it is known,
+                        // into a self-describing future object, and poll
+                        // that through SLA_DYN_FUTURE_VT everywhere.
+                        const async_vt: ?[]const u8 = if (lowering_rules.planAsyncJoin2AwaitContinuation(func) != null)
+                            try self.asyncJoin2AwaitVTableName(call.func_name)
+                        else if (lowering_rules.planAsyncTwoAwaitContinuation(func) != null)
+                            try self.asyncTwoAwaitVTableName(call.func_name)
+                        else if (lowering_rules.planAsyncLinearAwaitContinuation(func) != null)
+                            try self.asyncLinearAwaitVTableName(call.func_name)
+                        else if (lowering_rules.planAsyncGeneralAwaitContinuation(func) != null)
+                            try self.asyncGeneralAwaitVTableName(call.func_name)
+                        else if (lowering_rules.planAsyncLoopAwaitContinuation(func) != null)
+                            try self.asyncLoopAwaitVTableName(call.func_name)
+                        else if (lowering_rules.planAsyncSingleAwaitContinuation(func) != null)
+                            try self.asyncSingleAwaitVTableName(call.func_name)
+                        else
+                            null;
+                        if (async_vt) |vt_name| {
+                            const vt_reg = try self.newTmp();
+                            const future_obj = try self.newTmp();
+                            self.outPrint("    {s} = &{s}\n", .{ vt_reg, vt_name }) catch return CodegenError.CodegenError;
+                            self.outPrint("    EXPAND FUTURE_NEW {s}, {s}, {s}\n", .{ future_obj, reg, vt_reg }) catch return CodegenError.CodegenError;
+                            try self.emitRelease(vt_reg);
+                            try self.emitForgetMovedValue(reg);
+                            try self.future_state_vtables.put(future_obj, "SLA_DYN_FUTURE_VT");
+                            try self.recordFutureReadiness(future_obj, .unknown);
+                            return future_obj;
                         }
                       }
                     }

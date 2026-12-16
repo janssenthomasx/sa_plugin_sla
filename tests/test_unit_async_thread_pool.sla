@@ -8,11 +8,11 @@
 @import "sa_std/core/arc.sa"
 @import "sa_std/core/result.sa"
 @import "sa_std/thread.sa"
-@import "sa_std/time.sla"
+@import "sa_std/core/task.sa"
 
 // Cross-thread async task pool: async fn futures (with real Pending
 // suspensions via future::defer_ready) are moved onto OS threads, driven to
-// completion by a loop-block_on, and collected through Arc<Mutex<i32>>.
+// completion by a task::poll loop-block_on, and collected through Arc<Mutex<i32>>.
 // Complements test_unit_async_executor_runtime.sla (single-threaded
 // task/executor macros) with the threaded spawn+join shape.
 //
@@ -22,45 +22,31 @@
 // PIN_MUT_NEW pipeline this file shares with demos/rosetta/09 (pre-existing:
 // copying that CI-green demo into tests/ fails the same way).
 
-fn pool_now_ns() -> u64 {
-    let started = Instant::now();
-    return started.raw_ns();
-}
-
 async fn pool_job(x: i32) -> i32 {
     let v = future::defer_ready(x).await;
     let w = future::defer_ready(v * 10).await;
     return w;
 }
 
-// Looping block_on: poll until Ready; on Pending sleep ~1ms and re-poll.
+// Looping block_on: drive the async fn's state machine with task::poll
+// until Ready; on Pending sleep ~1ms and re-poll.
+//
+// FUTURE_READY_POLL_STATE is the poll of a ReadyFuture: it only reads that
+// future's state word. An `async fn` with `future::defer_ready` awaits
+// returns a state machine, and reading it as a ReadyFuture never turns
+// Ready (the loop used to spin to its 2 s clock budget and panic(9600),
+// which a truncated exit status read as 0 = pass). task::poll runs the
+// state machine one step per call, like the single-thread executor tests.
+//
+// Bounded by an iteration count, not the clock: with no `time` capability
+// every clock read returns 0 and a time-driven loop never ends. A future
+// that never turns Ready fails with 9600 once the budget is spent.
 fn pool_block_on(future: future<i32>) -> i32 {
-    let data: ptr = PTR_NULL();
-    let raw = RAW_WAKER_NEW(data, data);
-    let waker = WAKER_FROM_RAW(raw);
-    let context = CONTEXT_FROM_WAKER(waker);
-    let boxed = Box::new(future);
-    let future_ref = *boxed;
-    let pinned = stack_alloc();
-    PIN_MUT_NEW(pinned, future_ref);
-
-    // Bounded by an iteration count as well as the clock: when the
-    // runner grants no `time` capability every clock read returns 0
-    // (the runtime says so once on stderr), and a purely time-driven
-    // loop never ends. A zero clock fails fast with 9601; a future that
-    // never turns Ready fails with 9600 once the budget is spent.
-    let start = pool_now_ns();
-    if start == 0 {
-        panic(9601);
-    };
-    let deadline = start + 2000000000;
+    let task = task::new(future);
     let polls: i32 = 0;
-    while polls < 4000 && pool_now_ns() < deadline {
-        let poll = FUTURE_READY_POLL_STATE(PIN_MUT_GET_MUT(pinned));
-        let ready = POLL_IS_READY(poll);
-        if ready == true {
-            let value: i32 = POLL_VALUE(poll);
-            return value;
+    while polls < 4000 {
+        if task::poll(task) == true {
+            return task::result(task);
         };
         THREAD_SLEEP_MS(1);
         polls = polls + 1;
