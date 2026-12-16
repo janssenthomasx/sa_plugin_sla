@@ -44,8 +44,18 @@ fn pool_block_on(future: future<i32>) -> i32 {
     let pinned = stack_alloc();
     PIN_MUT_NEW(pinned, future_ref);
 
-    let deadline = pool_now_ns() + 2000000000;
-    while pool_now_ns() < deadline {
+    // Bounded by an iteration count as well as the clock: when the
+    // runner grants no `time` capability every clock read returns 0
+    // (the runtime says so once on stderr), and a purely time-driven
+    // loop never ends. A zero clock fails fast with 9601; a future that
+    // never turns Ready fails with 9600 once the budget is spent.
+    let start = pool_now_ns();
+    if start == 0 {
+        panic(9601);
+    };
+    let deadline = start + 2000000000;
+    let polls: i32 = 0;
+    while polls < 4000 && pool_now_ns() < deadline {
         let poll = FUTURE_READY_POLL_STATE(PIN_MUT_GET_MUT(pinned));
         let ready = POLL_IS_READY(poll);
         if ready == true {
@@ -53,6 +63,7 @@ fn pool_block_on(future: future<i32>) -> i32 {
             return value;
         };
         THREAD_SLEEP_MS(1);
+        polls = polls + 1;
     }
     panic(9600);
 }
