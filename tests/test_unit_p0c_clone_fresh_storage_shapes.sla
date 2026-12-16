@@ -1,0 +1,89 @@
+@import "sa_std/vec.sa"
+@import "sa_std/string.sa"
+@import "sa_std/ptr.sa"
+
+// P0-C regression guard (hark stage2, 2026-12-16): a clone of an owning
+// aggregate must not share element storage with the original. Passes at
+// f679695e (fresh-array clone already in codegen genPushClonedBufferElements);
+// kept so a regression of invariant 3 turns red.
+// share element storage with the original. Names follow the brief's minims.
+
+struct Holder {
+    items: Vec<i32>,
+    tag: i32,
+}
+
+struct Bag {
+    names: Vec<String>,
+}
+
+fn make_holder() -> Holder {
+    let v: Vec<i32> = Vec::new();
+    v.push(1);
+    v.push(2);
+    return Holder { items: v, tag: 7 };
+}
+
+// clone-shallow-share-field-return-fn-tail
+fn field_clone_tail(h: &Holder) -> Vec<i32> {
+    return h.items.clone();
+}
+
+// clone-shallow-share-bare-borrow-fn-tail
+fn bare_borrow_clone_tail(v: &Vec<i32>) -> Vec<i32> {
+    return v.clone();
+}
+
+fn sink(v: Vec<i32>) -> i32 {
+    let n = v.len() as i32;
+    return n;
+}
+
+@test "field clone at fn tail does not share the element array"() {
+    let h = make_holder();
+    let c = field_clone_tail(&h);
+    c[0] = 99;
+    if h.items[0] != 1 { panic(8101); };
+    if c[0] != 99 { panic(8102); };
+}
+
+@test "bare borrow clone at fn tail does not share the element array"() {
+    let v: Vec<i32> = Vec::new();
+    v.push(5);
+    let c = bare_borrow_clone_tail(&v);
+    c[0] = 6;
+    if v[0] != 5 { panic(8111); };
+}
+
+@test "field clone sunk in a branch leaves the original intact"() {
+    let h = make_holder();
+    let flag = h.tag == 7;
+    if flag {
+        let n = sink(h.items.clone());
+        if n != 2 { panic(8121); };
+    };
+    h.items[1] = 40;
+    if h.items[1] != 40 { panic(8122); };
+    if h.items.len() != 2 { panic(8123); };
+}
+
+@test "struct clone does not share nested vec of strings"() {
+    let names: Vec<String> = Vec::new();
+    names.push(format("a"));
+    let b = Bag { names: names };
+    let c = b.clone();
+    c.names.push(format("b"));
+    if b.names.len() != 1 { panic(8131); };
+    if c.names.len() != 2 { panic(8132); };
+}
+
+@test "vec of vecs clone gets fresh inner arrays"() {
+    let inner: Vec<i32> = Vec::new();
+    inner.push(1);
+    let outer: Vec<Vec<i32>> = Vec::new();
+    outer.push(inner);
+    let c = outer.clone();
+    c[0].push(2);
+    if outer[0].len() != 1 { panic(8141); };
+    if c[0].len() != 2 { panic(8142); };
+}
