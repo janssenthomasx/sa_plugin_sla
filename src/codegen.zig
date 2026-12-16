@@ -444,6 +444,13 @@ pub const Codegen = struct {
     /// compilation mode, unlike checker expr_types records.
     current_fn_ret_ty: ?*const ast.Type = null,
     async_pending_return_emitted: bool,
+    /// Owned-temp match scrutinee shells (a call/match/if result) whose
+    /// arms are being generated, innermost last. A `return` inside such
+    /// an arm leaves the function before the merge label, where the shell
+    /// is otherwise retired (REG2-D3), so the return path retires it.
+    /// Beyond the fixed depth nothing is tracked (prior behaviour).
+    match_shells: [16][]const u8 = undefined,
+    match_shell_len: usize = 0,
     thread_helper_idx: usize,
     use_plain_time_sleep_ms_abi: bool,
 
@@ -12360,6 +12367,14 @@ pub const Codegen = struct {
         self.current_async_return_ty = if (f.is_async) f.ret_ty else null;
         self.current_fn_ret_ty = f.ret_ty;
         self.async_pending_return_emitted = false;
+        // A nested function body never retires the enclosing body's shells.
+        const prev_match_shells = self.match_shells;
+        const prev_match_shell_len = self.match_shell_len;
+        self.match_shell_len = 0;
+        defer {
+            self.match_shells = prev_match_shells;
+            self.match_shell_len = prev_match_shell_len;
+        }
         defer self.current_async = prev_async;
         defer self.current_async_return_ty = prev_async_return_ty;
         defer self.current_fn_ret_ty = prev_fn_ret_ty;
@@ -20083,6 +20098,7 @@ pub const Codegen = struct {
                         }
                     }
                 }
+                try self.emitReturnMatchShellReleases(val_reg);
                 try self.emitVaEndIfVariadic();
                 if (self.sret_out) |out_name| {
                     // TASK-106 N2: sret variant returns the caller's slot.
@@ -21249,6 +21265,29 @@ pub const Codegen = struct {
     /// must retire the scrutinee shell once every fall-through arm has
     /// merged. Named scrutinees (and place/move/borrow forms) stay owned
     /// by the existing checker cleanup discipline.
+    fn pushMatchShell(self: *Codegen, mat: *const ast.MatchExpr, val_reg: []const u8) bool {
+        if (!matchScrutineeIsOwnedTemp(mat) or self.match_shell_len >= self.match_shells.len) return false;
+        self.match_shells[self.match_shell_len] = val_reg;
+        self.match_shell_len += 1;
+        return true;
+    }
+
+    fn popMatchShell(self: *Codegen, pushed: bool) void {
+        if (pushed) self.match_shell_len -= 1;
+    }
+
+    /// Return path: retire every enclosing owned-temp scrutinee shell,
+    /// innermost first, except the register being returned itself.
+    fn emitReturnMatchShellReleases(self: *Codegen, returned: ?[]const u8) CodegenError!void {
+        var i = self.match_shell_len;
+        while (i > 0) {
+            i -= 1;
+            const shell = self.match_shells[i];
+            if (returned) |r| if (std.mem.eql(u8, r, shell)) continue;
+            try self.emitRelease(shell);
+        }
+    }
+
     fn matchScrutineeIsOwnedTemp(mat: *const ast.MatchExpr) bool {
         return switch (mat.val.*) {
             .call_expr, .match_expr, .if_expr => true,
@@ -21315,6 +21354,7 @@ pub const Codegen = struct {
 
         self.outPrint("    jmp {s}\n\n", .{check_labels.items[0]}) catch return CodegenError.CodegenError;
 
+        const shell_pushed = self.pushMatchShell(mat, val_reg);
         for (mat.cases, 0..) |case, i| {
             self.outPrint("{s}:\n", .{check_labels.items[i]}) catch return CodegenError.CodegenError;
             if (i > 0) {
@@ -21386,6 +21426,7 @@ pub const Codegen = struct {
             }
             self.outPrint("\n", .{}) catch return CodegenError.CodegenError;
         }
+        self.popMatchShell(shell_pushed);
         if (has_fallthrough_state) try self.restoreConsumedBindings(&fallthrough_consumed);
         if (has_fallthrough_state) {
             self.store_moved_bindings.clearRetainingCapacity();
@@ -21468,6 +21509,7 @@ pub const Codegen = struct {
 
         self.outPrint("    jmp {s}\n\n", .{check_labels.items[0]}) catch return CodegenError.CodegenError;
 
+        const shell_pushed = self.pushMatchShell(mat, val_reg);
         for (mat.cases, 0..) |case, i| {
             self.outPrint("{s}:\n", .{check_labels.items[i]}) catch return CodegenError.CodegenError;
             if (i > 0) {
@@ -21551,6 +21593,7 @@ pub const Codegen = struct {
             }
             self.outPrint("\n", .{}) catch return CodegenError.CodegenError;
         }
+        self.popMatchShell(shell_pushed);
         if (has_fallthrough_state) try self.restoreConsumedBindings(&fallthrough_consumed);
         if (has_fallthrough_state) {
             self.store_moved_bindings.clearRetainingCapacity();

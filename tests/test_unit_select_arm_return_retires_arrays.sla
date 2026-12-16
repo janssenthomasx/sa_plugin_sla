@@ -1,0 +1,92 @@
+@import "sa_std/task.sai"
+
+// A select lowers to synthetic heap-alloc handle/op arrays
+// (__sel_handles_N / __sel_ops_N) retired at block exit. An arm that
+// `return`s leaves before block exit, and the checker never saw those
+// lets, so the return path must retire them itself; otherwise the
+// register stays Active at function exit (MemoryLeak 1012, e.g.
+// test_unit_go_select_tail / test_unit_def_xlvi_chan_select_text).
+// Covers send and recv arms, a return inside an if within an arm,
+// a select inside a loop, and a mixed (return + fallthrough) select.
+
+fn try_put(ch: Chan<u64>, v: u64) -> bool {
+    select {
+        case ch.send(v) {
+            return true;
+        }
+        default {
+            return false;
+        }
+    }
+}
+
+fn try_take(ch: Chan<u64>) -> u64 {
+    select {
+        case let (v, closed) = ch.recv() {
+            if closed { return 0 as u64; };
+            return v;
+        }
+        default {
+            return 99 as u64;
+        }
+    }
+}
+
+fn drain_count(ch: Chan<u64>) -> i32 {
+    let n: i32 = 0;
+    while n < 10 {
+        select {
+            case let (v, closed) = ch.recv() {
+                n = n + 1;
+            }
+            default {
+                return n;
+            }
+        }
+    }
+    return n;
+}
+
+fn mixed(ch: Chan<u64>) -> i32 {
+    let r: i32 = 0;
+    select {
+        case let (v, closed) = ch.recv() {
+            return 7;
+        }
+        default {
+            r = 3;
+        }
+    }
+    return r;
+}
+
+@test "select send arm return retires arrays"() {
+    let ch: Chan<u64> = Chan::new(1);
+    if try_put(ch, 5 as u64) != true { panic(64001); };
+    if try_put(ch, 6 as u64) { panic(64002); };
+    ch.destroy();
+}
+
+@test "select recv arm return retires arrays"() {
+    let ch: Chan<u64> = Chan::new(1);
+    if try_take(ch) != 99 as u64 { panic(64011); };
+    ch.send(4 as u64);
+    if try_take(ch) != 4 as u64 { panic(64012); };
+    ch.destroy();
+}
+
+@test "select in a loop with a returning arm"() {
+    let ch: Chan<u64> = Chan::new(4);
+    ch.send(1 as u64);
+    ch.send(2 as u64);
+    if drain_count(ch) != 2 { panic(64021); };
+    ch.destroy();
+}
+
+@test "select with one returning and one fallthrough arm"() {
+    let ch: Chan<u64> = Chan::new(1);
+    if mixed(ch) != 3 { panic(64031); };
+    ch.send(1 as u64);
+    if mixed(ch) != 7 { panic(64032); };
+    ch.destroy();
+}

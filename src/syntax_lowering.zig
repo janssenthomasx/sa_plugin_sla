@@ -287,6 +287,31 @@ pub const Lowerer = struct {
         return try out.toOwnedSlice();
     }
 
+    /// Append `names` to the cleanup list of every return statement in
+    /// `stmts` (statement nesting only: if/else, block, loops, match
+    /// arms). Closures are expressions and are never entered.
+    fn addReturnCleanups(self: *Lowerer, stmts: []const *ast.Node, names: []const []const u8) LowerError!void {
+        for (stmts) |stmt| switch (stmt.*) {
+            .return_stmt => {
+                var list = self.tc.cleanups.get(stmt) orelse std.array_list.Managed([]const u8).init(self.allocator);
+                for (names) |name| try list.append(name);
+                try self.tc.cleanups.put(stmt, list);
+            },
+            .block_stmt => |b| try self.addReturnCleanups(b.body, names),
+            .while_stmt => |w| try self.addReturnCleanups(w.body, names),
+            .for_stmt => |f| try self.addReturnCleanups(f.body, names),
+            .expr_stmt => |e| switch (e.*) {
+                .if_expr => |i| {
+                    try self.addReturnCleanups(i.then_block, names);
+                    if (i.else_block) |els| try self.addReturnCleanups(els, names);
+                },
+                .match_expr => |m| for (m.cases) |case| try self.addReturnCleanups(case.body, names),
+                else => {},
+            },
+            else => {},
+        };
+    }
+
     fn lowerStmtChildren(self: *Lowerer, stmt: *ast.Node, out: *std.array_list.Managed(*ast.Node)) LowerError!void {
         switch (stmt.*) {
             .block_stmt => stmt.block_stmt.body = try self.lowerBlock(stmt.block_stmt.body),
@@ -1349,7 +1374,9 @@ pub const Lowerer = struct {
         try self.emitRcCheck(out, rc_name, 60916);
 
         // Dispatch chain, built from the last branch backwards.
-        const Branch = struct { value: i64, body: []const *ast.Node };
+        // slot_alias: a recv arm whose binding aliases the slot region
+        // (aggregate payload); its returns never retire the slot array.
+        const Branch = struct { value: i64, body: []const *ast.Node, slot_alias: bool = false };
         var branches = std.array_list.Managed(Branch).init(self.allocator);
         defer branches.deinit();
         if (sel.timeout_body) |timeout_body| {
@@ -1362,6 +1389,7 @@ pub const Lowerer = struct {
             const info = self.tc.chan_calls.get(case.call) orelse return self.fail("internal: select case was not recorded by the checker", .{});
             var body = std.array_list.Managed(*ast.Node).init(self.allocator);
             errdefer body.deinit();
+            var slot_alias = false;
             if (info.kind == .recv) {
                 // Bind the arm's name to the payload reinterpreted
                 // in place in the select slot region: no payload
@@ -1389,7 +1417,7 @@ pub const Lowerer = struct {
                     // leaves the binding Active.
                     if (sv.ref_name != null) {
                         try body.append(try self.forgetStmt(sp.name, sp.ty));
-                    }
+                    } else slot_alias = true;
                 }
                 if (case.bind_closed) |bind_closed| {
                     const closed_ident = try self.identNode(closed_name, try self.tyPrim(.u32));
@@ -1400,8 +1428,17 @@ pub const Lowerer = struct {
             }
             const lowered_body = try self.lowerBlock(case.body);
             for (lowered_body) |body_stmt| try body.append(body_stmt);
-            try branches.append(.{ .value = @intCast(i), .body = try body.toOwnedSlice() });
+            try branches.append(.{ .value = @intCast(i), .body = try body.toOwnedSlice(), .slot_alias = slot_alias });
         }
+        // The synthetic heap-alloc handle / op arrays are retired at
+        // block exit through the cleanup list of the block's last
+        // statement. An arm that returns leaves before that point, and
+        // the checker never saw these lets, so its return cleanup list
+        // lacks them (MemoryLeak 1012 on __sel_handles_N). Name them on
+        // every return statement reachable inside the arm bodies.
+        const synthetic = [_][]const u8{ handles_name, ops_name, slots_name };
+        for (branches.items) |branch|
+            try self.addReturnCleanups(branch.body, if (branch.slot_alias) synthetic[0..2] else synthetic[0..]);
         // The dispatch chain is exhaustive by construction:
         // sa_chan_select only returns -2 when a timeout arm exists,
         // -1 when a default arm exists, and otherwise a case index.

@@ -1,0 +1,107 @@
+@import "sa_std/core/option.sa"
+@import "sa_std/core/result.sa"
+@import "sa_std/sync/mpsc.sa"
+@import "sa_std/thread.sa"
+
+// A `match` on an owned temporary (a call result) whose arms all
+// `return` never reaches the merge label, where the scrutinee shell is
+// retired (REG2-D3). The return path must retire the shell itself, or
+// the shell register stays Active at function exit (MemoryLeak 1012,
+// e.g. `roundtrip()` in test_unit_text_mpsc_channel_destructure_drop,
+// register tmp_80). Also covers a mixed arm (one returns, one falls
+// through), a nested match, and a return inside an `if` within an arm.
+
+fn maybe(x: i32) -> Option<i32> {
+    if x > 0 { return Option::Some(x); };
+    return Option::None;
+}
+
+fn checked(x: i32) -> Result<i32, i32> {
+    if x > 0 { return Result::Ok(x); };
+    return Result::Err(x);
+}
+
+fn opt_all_return(x: i32) -> i32 {
+    match maybe(x) {
+        Some(v) => { return v + 1; },
+        None => { return -1; },
+    };
+}
+
+fn res_all_return(x: i32) -> i32 {
+    match checked(x) {
+        Ok(v) => { return v * 2; },
+        Err(e) => { return e - 1; },
+    };
+}
+
+fn res_mixed(x: i32) -> i32 {
+    let r = match checked(x) {
+        Ok(v) => { v + 10 },
+        Err(e) => { return 0 - 5; },
+    };
+    return r;
+}
+
+fn res_nested(x: i32, y: i32) -> i32 {
+    match checked(x) {
+        Ok(v) => {
+            match maybe(y) {
+                Some(w) => { return v + w; },
+                None => { return v; },
+            };
+        },
+        Err(e) => { return -100; },
+    };
+}
+
+fn res_if_in_arm(x: i32) -> i32 {
+    let r = match checked(x) {
+        Ok(v) => {
+            if v > 50 { return 50; };
+            v
+        },
+        Err(e) => { 0 },
+    };
+    return r;
+}
+
+fn chan_roundtrip() -> i32 {
+    let (tx, rx) = mpsc::channel();
+    tx.send(41);
+    match rx.recv() {
+        Ok(x) => { return x + 1; },
+        Err(e) => { return -1; },
+    };
+}
+
+@test "match arm return retires an owned-temp option shell"() {
+    if opt_all_return(4) != 5 { panic(63001); };
+    if opt_all_return(0) != -1 { panic(63002); };
+}
+
+@test "match arm return retires an owned-temp result shell"() {
+    if res_all_return(3) != 6 { panic(63011); };
+    if res_all_return(-2) != -3 { panic(63012); };
+}
+
+@test "match arm return with a fallthrough arm"() {
+    if res_mixed(1) != 11 { panic(63021); };
+    if res_mixed(-1) != -5 { panic(63022); };
+}
+
+@test "nested match arm returns retire both shells"() {
+    if res_nested(1, 2) != 3 { panic(63031); };
+    if res_nested(1, 0) != 1 { panic(63032); };
+    if res_nested(-1, 2) != -100 { panic(63033); };
+}
+
+@test "return inside an if within a match arm"() {
+    if res_if_in_arm(70) != 50 { panic(63041); };
+    if res_if_in_arm(7) != 7 { panic(63042); };
+    if res_if_in_arm(-7) != 0 { panic(63043); };
+}
+
+@test "mpsc recv match arm return retires the result shell"() {
+    if chan_roundtrip() != 42 { panic(63051); };
+}
