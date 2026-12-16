@@ -1760,6 +1760,35 @@ pub const TypeChecker = struct {
         return try self.internDropPlan(.{ .deep_struct = fields });
     }
 
+    /// Drop plan for the value an annotated whole-value assignment
+    /// overwrites. Same as planValueDrop, except that a scalar struct
+    /// binding value (source plan `.none`, but in the SA-text backend
+    /// the value IS a heap cell, freed at scope exit by the codegen
+    /// aggregate-home rule) gets the synthetic own-box plan, so the
+    /// old cell is freed before the store instead of leaking
+    /// (proxy_connect_exchange `result = h`: one 8-byte cell per hit).
+    /// Note abiBoxesStructValue is the Vec-element rule: an 8-byte
+    /// inline-POD struct is stored inline in a Vec but is still a heap
+    /// cell as a binding value.
+    pub fn overwrittenValueDropPlan(self: *TypeChecker, ty: *const ast.Type) TypeError!*const lowering_rules.DropPlan {
+        const plan = try self.planValueDrop(ty);
+        if (plan.* == .none and self.bindingValueIsHeapCell(ty)) return try self.boxedValueDropPlan();
+        return plan;
+    }
+
+    fn bindingValueIsHeapCell(self: *TypeChecker, ty: *const ast.Type) bool {
+        if (ty.* != .user_defined) return false;
+        const ud = ty.user_defined;
+        if (dropPlanExcludedType(ud.name)) return false;
+        if (lowering_rules.isExcludedAggregateHomeName(ud.name)) return false;
+        if (lowering_rules.smartPointerDerefType(ty) != null) return false;
+        const decl = self.structs.get(ud.name) orelse return false;
+        if (decl.is_opaque or decl.is_union) return false;
+        // A Copy struct's assignment does not move its source; leave
+        // its overwrite alone (conservative: at worst the old leak).
+        return !self.typeIsCopy(@constCast(ty));
+    }
+
     pub fn planValueDrop(self: *TypeChecker, ty: *const ast.Type) TypeError!*const lowering_rules.DropPlan {
         if (self.drop_plan_cache.get(ty)) |cached| return cached;
         if (self.drop_plan_active.contains(ty)) {
@@ -11049,7 +11078,7 @@ pub const TypeChecker = struct {
                         const self_assign = assign.value.* == .identifier and
                             std.mem.eql(u8, assign.value.identifier, assign.target.identifier);
                         if (!self_assign) {
-                            const plan = try self.planValueDrop(sym.ty);
+                            const plan = try self.overwrittenValueDropPlan(sym.ty);
                             switch (plan.kind()) {
                                 .none => {},
                                 .buffer, .buffer_growvec => try self.assign_drop_old.put(stmt, .shallow),

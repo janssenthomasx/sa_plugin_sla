@@ -1,0 +1,26 @@
+// R15: an overwritten scalar-struct binding frees its old heap cell before
+// the store (sa_std http_proxy proxy_connect_exchange `result = h` leaked one
+// 8-byte cell per hit). Runs under MALLOC_CHECK_=3 without a double free.
+
+struct OwHead {
+    status: i32,
+    code: u32,
+}
+
+fn ow_mk(status: i32, code: u32) -> OwHead {
+    return OwHead { status: status, code: code };
+}
+
+fn ow_loop(n: u32) -> i32 {
+    let r: OwHead = ow_mk(0, 0);
+    let i: u32 = 0;
+    while i < n {
+        r = ow_mk(1, i);
+        i = i + 1;
+    }
+    return r.status;
+}
+
+@test "overwritten boxed slot"() {
+    if ow_loop(3) != 1 { panic(67201); };
+}

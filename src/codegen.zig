@@ -2391,9 +2391,13 @@ pub const Codegen = struct {
 
     fn emitOverwrittenValueDropText(self: *Codegen, assign_node: *const ast.Node, key: []const u8, addr_reg: []const u8, offset: usize, value_ty: *const ast.Type) CodegenError!void {
         if (self.tc.assignDropMode(assign_node) == null) return;
-        const plan = self.tc.planValueDrop(value_ty) catch return;
+        const plan = self.tc.overwrittenValueDropPlan(value_ty) catch return;
         if (plan.* == .none) return;
         if (key.len == 0) return;
+        // Own-box plan only: a slot-aliased binding (channel scratch
+        // slot) owns no heap cell; never free what it holds (mirrors
+        // the scope-exit cell-free rule).
+        if (plan.* == .deep_struct and plan.deep_struct.len == 1 and plan.deep_struct[0].own_box and self.slot_aliased_bindings.contains(addr_reg)) return;
         const old_reg = try self.newTmp();
         self.outPrint("    {s} = load {s}+{} as ptr\n", .{ old_reg, addr_reg, offset }) catch return CodegenError.CodegenError;
         try self.emitDeepValueDropText(old_reg, value_ty, plan, key, assign_node, true, true);

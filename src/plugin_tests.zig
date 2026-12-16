@@ -3005,6 +3005,83 @@ test "sla shared static call plan emits void calls without result registers" {
     try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
 }
 
+test "sla sa codegen frees the overwritten box of a scalar struct slot" {
+    var original_cwd = try sio.cwd().openDir(".", .{});
+    defer original_cwd.close();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var tdir: sio.Dir = .{ .inner = tmp.dir };
+
+    // R15: a scalar struct value is a heap box in the SA-text ABI even
+    // though its source drop plan is `.none`. `r = ow_mk(..)` stored the
+    // new box over the old one without freeing it (sa_std http_proxy
+    // proxy_connect_exchange `result = h`: one 8-byte box per hit). The
+    // overwrite must free the old box first: one free in the loop body,
+    // one at scope exit.
+    const source =
+        \\struct OwHead {
+        \\    status: i32,
+        \\    code: u32,
+        \\}
+        \\
+        \\fn ow_mk(status: i32, code: u32) -> OwHead {
+        \\    return OwHead { status: status, code: code };
+        \\}
+        \\
+        \\fn ow_loop(n: u32) -> i32 {
+        \\    let r: OwHead = ow_mk(0, 0);
+        \\    let i: u32 = 0;
+        \\    while i < n {
+        \\        r = ow_mk(1, i);
+        \\        i = i + 1;
+        \\    }
+        \\    return r.status;
+        \\}
+        \\
+        \\@test "overwritten boxed slot"() {
+        \\    if ow_loop(3) != 1 { panic(67201); };
+        \\}
+    ;
+    try tdir.writeFile(.{ .sub_path = "main.sla", .data = source });
+    try tdir.setAsCwd();
+    defer original_cwd.setAsCwd() catch {};
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var stderr_buf = std.array_list.Managed(u8).init(std.testing.allocator);
+    defer stderr_buf.deinit();
+    var stderr_fw = sio.ForwardWriter(sio.ManagedWriter).init(sio.managedWriter(&stderr_buf));
+
+    const sa_code = (try compileSlaToSaStringWithOptions(
+        arena.allocator(),
+        "main.sla",
+        "main.test.sa",
+        stderr_fw.writer(),
+        .{
+            .test_filter = "overwritten boxed slot",
+            .prune_for_test_codegen = true,
+            .load_reachable_imported_bodies_from_registry = true,
+        },
+    )) orelse {
+        try stderr_fw.writer().flush();
+        std.debug.print("{s}", .{stderr_buf.items});
+        return error.TestUnexpectedResult;
+    };
+
+    const start = std.mem.indexOf(u8, sa_code, "@sla__ow_loop(") orelse return error.TestUnexpectedResult;
+    const rest = sa_code[start..];
+    const end = std.mem.indexOf(u8, rest, "\n@test") orelse rest.len;
+    const body = rest[0..end];
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, body, "call @sa_mem_free("));
+    // The in-loop free comes before the overwriting store.
+    const loop = std.mem.indexOf(u8, body, "L_WHILE_BODY") orelse return error.TestUnexpectedResult;
+    const loop_free = std.mem.indexOfPos(u8, body, loop, "call @sa_mem_free(") orelse return error.TestUnexpectedResult;
+    const loop_store = std.mem.indexOfPos(u8, body, loop, "store r+0,") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(loop_free < loop_store);
+    try stderr_fw.writer().flush();
+    try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
+}
+
 test "sla sa codegen frees owned String and Vec params deeply" {
     var original_cwd = try sio.cwd().openDir(".", .{});
     defer original_cwd.close();
