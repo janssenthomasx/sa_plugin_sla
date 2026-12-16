@@ -1,0 +1,65 @@
+// R13: `let h = f()` with an sret-eligible type binds h to a stack slot in
+// the caller frame. `result = h` then stored that slot address in
+// `result`, and the non-sret variant returned it (a pointer into a dead
+// frame); `sa check` rejects the `^h` as StackEscape. Found through
+// sa_std http_proxy proxy_connect_exchange (decl_http_proxy_* tests).
+
+struct CopiedHead {
+    status: i32,
+    code: u32,
+}
+
+fn copied_head(status: i32, code: u32) -> CopiedHead {
+    return CopiedHead { status: status, code: code };
+}
+
+fn copied_read(n: u32) -> CopiedHead {
+    if n == 0 {
+        return CopiedHead { status: 5, code: 0 };
+    };
+    return CopiedHead { status: 0, code: n };
+}
+
+fn copied_exchange(start: u32) -> CopiedHead {
+    let result: CopiedHead = copied_head(-1, 0);
+    let interims: u32 = 0;
+    let n: u32 = start;
+    let done: bool = false;
+    while !done {
+        let h = copied_read(n);
+        if h.status != 0 {
+            result = h;
+            done = true;
+        } else {
+            if h.code >= 100 && h.code < 200 {
+                interims = interims + 1;
+                n = n + 1;
+                if interims > 4 {
+                    result = copied_head(-2, h.code);
+                    done = true;
+                };
+            } else {
+                result = h;
+                done = true;
+            };
+        };
+    }
+    return result;
+}
+
+@test "sret copied out binding: error head"() {
+    let r: CopiedHead = copied_exchange(0);
+    if r.status != 5 { panic(67101); };
+}
+
+@test "sret copied out binding: final head after interims"() {
+    let r: CopiedHead = copied_exchange(198);
+    if r.status != 0 { panic(67102); };
+    if r.code != 200 { panic(67103); };
+}
+
+@test "sret copied out binding: too many interims"() {
+    let r: CopiedHead = copied_exchange(100);
+    if r.status != -2 { panic(67104); };
+    if r.code != 104 { panic(67105); };
+}

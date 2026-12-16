@@ -286,6 +286,10 @@ pub const Codegen = struct {
     stack_alloc_ptr_bindings: std.StringHashMap(void),
     addressable_bindings: std.StringHashMap(void),
     assigned_bindings: std.StringHashMap(void),
+    /// R13: bindings whose whole value is assigned into another binding
+    /// (`result = h`). Such a `let h = f()` never takes the caller-frame
+    /// sret slot: the copy would carry the stack address out of the slot.
+    copied_out_bindings: std.StringHashMap(void),
     assigned_value_slots: std.StringHashMap(void),
     repeated_let_bindings: std.StringHashMap(void),
     global_const_bindings: std.StringHashMap(void),
@@ -494,6 +498,7 @@ pub const Codegen = struct {
             .stack_alloc_ptr_bindings = std.StringHashMap(void).init(allocator),
             .addressable_bindings = std.StringHashMap(void).init(allocator),
             .assigned_bindings = std.StringHashMap(void).init(allocator),
+            .copied_out_bindings = std.StringHashMap(void).init(allocator),
             .assigned_value_slots = std.StringHashMap(void).init(allocator),
             .repeated_let_bindings = std.StringHashMap(void).init(allocator),
             .global_const_bindings = std.StringHashMap(void).init(allocator),
@@ -584,6 +589,7 @@ pub const Codegen = struct {
         self.stack_alloc_ptr_bindings.deinit();
         self.addressable_bindings.deinit();
         self.assigned_bindings.deinit();
+        self.copied_out_bindings.deinit();
         self.assigned_value_slots.deinit();
         self.repeated_let_bindings.deinit();
         self.global_const_bindings.deinit();
@@ -5909,6 +5915,11 @@ pub const Codegen = struct {
             .var_stmt => {},
             .assign_stmt => |assign| {
                 if (lowering_rules.rootIdentifier(assign.target)) |name| self.assigned_bindings.put(name, {}) catch return CodegenError.OutOfMemory;
+                switch (assign.value.*) {
+                    .identifier => |src| self.copied_out_bindings.put(src, {}) catch return CodegenError.OutOfMemory,
+                    .move_expr => |mv| if (mv.expr.* == .identifier) self.copied_out_bindings.put(mv.expr.identifier, {}) catch return CodegenError.OutOfMemory,
+                    else => {},
+                }
                 try self.collectAssignedBindingsInNode(assign.target);
                 try self.collectAssignedBindingsInNode(assign.value);
             },
@@ -12398,6 +12409,7 @@ pub const Codegen = struct {
         self.store_moved_bindings.clearRetainingCapacity();
         self.addressable_bindings.clearRetainingCapacity();
         self.assigned_bindings.clearRetainingCapacity();
+        self.copied_out_bindings.clearRetainingCapacity();
         self.assigned_value_slots.clearRetainingCapacity();
         self.aggregate_home_cells.clearRetainingCapacity();
         self.repeated_let_bindings.clearRetainingCapacity();
@@ -12867,6 +12879,7 @@ pub const Codegen = struct {
         self.store_moved_bindings.clearRetainingCapacity();
         self.addressable_bindings.clearRetainingCapacity();
         self.assigned_bindings.clearRetainingCapacity();
+        self.copied_out_bindings.clearRetainingCapacity();
         self.assigned_value_slots.clearRetainingCapacity();
         self.aggregate_home_cells.clearRetainingCapacity();
         self.repeated_let_bindings.clearRetainingCapacity();
@@ -13269,6 +13282,9 @@ pub const Codegen = struct {
                     }
                     if (self.assigned_bindings.contains(source_name)) {
                         self.assigned_bindings.put(alias, {}) catch return CodegenError.OutOfMemory;
+                    }
+                    if (self.copied_out_bindings.contains(source_name)) {
+                        self.copied_out_bindings.put(alias, {}) catch return CodegenError.OutOfMemory;
                     }
                     self.let_binding_aliases.put(stmt, alias) catch return CodegenError.OutOfMemory;
                     var let_copy = stmt.let_stmt;
@@ -15514,6 +15530,7 @@ pub const Codegen = struct {
             self.store_moved_bindings.clearRetainingCapacity();
             self.addressable_bindings.clearRetainingCapacity();
             self.assigned_bindings.clearRetainingCapacity();
+        self.copied_out_bindings.clearRetainingCapacity();
             self.assigned_value_slots.clearRetainingCapacity();
             self.repeated_let_bindings.clearRetainingCapacity();
             self.stack_alloc_bindings.clearRetainingCapacity();
@@ -18967,9 +18984,15 @@ pub const Codegen = struct {
                     // address (reg2_net_sys ni_parse_entry: `broadcast`
                     // assigned only inside a match arm -> SIGABRT "double
                     // free or corruption").
+                    // R13: so does a binding whose whole value is copied
+                    // into another binding (`result = h`): the copy stored
+                    // the sret slot address in `result`, which a non-sret
+                    // function then returned (sa_std http_proxy
+                    // proxy_connect_exchange: StackEscape at `^h`).
                     const prev_sret_call = self.sret_call_site;
                     self.sret_call_site = let.value.* == .call_expr and self.isSretReturnType(let_ty) and
-                        !self.assigned_bindings.contains(let.name);
+                        !self.assigned_bindings.contains(let.name) and
+                        !self.copied_out_bindings.contains(let.name);
                     defer self.sret_call_site = prev_sret_call;
                     const raw_val_reg = try self.genExpr(let.value, hoisted_allocs);
                     if (self.async_pending_return_emitted) return;
