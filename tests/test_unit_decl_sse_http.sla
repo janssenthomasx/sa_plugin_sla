@@ -6,8 +6,8 @@
 
 // DEF-DECL-SSE carrier, http file: sse_parser_feed_http_sse, the
 // composition of the parser with a live sa_http_client_sse_* stream
-// (fixture: this line's sse_stub.py on 127.0.0.1:18237, started by
-// the batch script; /events serves a fixed 70-byte two-event body
+// (fixture: tests/decl_sse_http/sse_stub.py on 127.0.0.1:18237,
+// started by the batch script; /events serves a fixed 70-byte two-event body
 // in two chunks, /missing answers 404 with an empty body).
 // Behaviour pinned at the pin by probes (evidence/probe_http*.sla):
 // the post is asynchronous -- it returns 0 even for a refused port,
